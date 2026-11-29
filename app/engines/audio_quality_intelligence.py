@@ -12,6 +12,7 @@ from scipy import signal
 from sqlmodel import Session, select
 
 from app.core.models import AudioProcessingHistory, AudioProvenance, UnifiedTrack
+from app.core.security import SecurityValidationError, validate_authorized_audio_path
 from app.engines.technical_analysis import TechnicalAnalysisEngine
 
 LOSSLESS_CODECS = {
@@ -821,6 +822,7 @@ class AudioQualityIntelligenceEngine:
         session_factory: Callable[[], Session],
         force: bool = False,
         progress_callback: Callable[[int, int, str], Any] | None = None,
+        allowed_dirs: list[Path] | None = None,
     ) -> dict[str, int]:
         """Batch-analyze all library tracks for Quality Intelligence without blocking the event loop."""
         stats = {"total": 0, "analyzed": 0, "skipped": 0, "failed": 0}
@@ -837,8 +839,13 @@ class AudioQualityIntelligenceEngine:
                     stats["skipped"] += 1
                     continue
                 try:
+                    if allowed_dirs is not None and trk.local_path:
+                        validate_authorized_audio_path(trk.local_path, allowed_dirs, check_magic_bytes=True)
                     await self.analyze_track_quality(trk, session, force=force)
                     stats["analyzed"] += 1
+                except (SecurityValidationError, FileNotFoundError) as sec_err:
+                    print(f"[AudioQualityIntelligence] Blocked invalid path track {tid}: {sec_err}")
+                    stats["failed"] += 1
                 except Exception as e:
                     print(f"[AudioQualityIntelligence] Batch error track {tid}: {e}")
                     stats["failed"] += 1

@@ -25,9 +25,12 @@ from app.core.security import (
     SecurityValidationError,
     build_safe_async_client,
     compute_sha256,
+    has_traversal_segment,
+    is_symlink_or_junction,
+    open_authorized_audio_fd,
     safe_join_path,
     validate_audio_magic_bytes,
-    validate_authorized_audio_path,
+    validate_authorized_audio_path_with_identity,
     validate_external_url,
 )
 from app.engines.audio_quality_intelligence import AudioQualityIntelligenceEngine
@@ -247,10 +250,12 @@ def _copy_local_audio_safely(
     dest: Path,
     max_bytes: int,
     cancel_event: asyncio.Event,
+    allowed_dirs: list[Path] | None = None,
+    expected_identity: tuple[int, int] | None = None,
 ) -> int:
-    """Copy a validated regular local audio file safely while limiting size and minimizing TOCTOU risk."""
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(resolved_src), flags)
+    """Copy a validated regular local audio file safely while limiting size and preventing TOCTOU swaps."""
+    effective_dirs = allowed_dirs if allowed_dirs is not None else get_settings().authorized_media_dirs()
+    fd = open_authorized_audio_fd(resolved_src, effective_dirs, expected_identity=expected_identity)
     copied = 0
     try:
         st = os.fstat(fd)
@@ -352,7 +357,7 @@ class AuthorizedSourceProvider(BaseAcquisitionProvider):
                 else get_settings().authorized_media_dirs()
             )
             try:
-                resolved_src, _ = validate_authorized_audio_path(
+                resolved_src, _, expected_identity = validate_authorized_audio_path_with_identity(
                     job.source_path,
                     allowed_dirs,
                     check_magic_bytes=True,
@@ -361,6 +366,8 @@ class AuthorizedSourceProvider(BaseAcquisitionProvider):
                 return None, f"Arquivo de origem local não encontrado: {job.source_path}"
             except SecurityValidationError as sec_err:
                 return None, f"Arquivo de origem local rejeitado pela política de segurança: {sec_err}"
+            except OSError as os_err:
+                return None, f"Falha ao inspecionar arquivo de origem local: {os_err}"
 
             try:
                 dest = safe_join_path(temp_dir, f"job_{job.id}_src{resolved_src.suffix.lower()}")
@@ -370,6 +377,8 @@ class AuthorizedSourceProvider(BaseAcquisitionProvider):
                     dest,
                     self.max_local_bytes,
                     cancel_event,
+                    allowed_dirs,
+                    expected_identity,
                 )
             except SecurityValidationError as sec_err:
                 return None, f"Arquivo de origem local rejeitado pela política de segurança: {sec_err}"
@@ -1002,7 +1011,14 @@ class DownloadStudioEngine:
                         final_dest = safe_join_path(self.output_dir, converted_path.name)
                         backup_path_str = None
                         old_local = Path(track.local_path) if (track and track.local_path) else None
-                        if old_local and old_local.exists():
+                        if old_local and (has_traversal_segment(str(old_local)) or is_symlink_or_junction(old_local)):
+                            self._append_log(
+                                job,
+                                "Aviso de segurança: local_path anterior inválido (symlink/traversal); "
+                                "backup/remoção ignorada.",
+                            )
+                            old_local = None
+                        if old_local and old_local.is_file():
                             ts = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
                             bkp = safe_join_path(self.backup_dir, f"{old_local.stem}_{ts}{old_local.suffix}")
                             await asyncio.to_thread(shutil.copy2, old_local, bkp)

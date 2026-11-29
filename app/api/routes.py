@@ -1,7 +1,10 @@
 import asyncio
+import logging
+import os
 import re
 import secrets
 import shutil
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -17,7 +20,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlmodel import Session, select
 
@@ -36,9 +39,14 @@ from app.core.auth import (
     verify_websocket_access,
 )
 from app.core.credentials import CredentialValidationError, persist_env_credentials
-from app.core.database import engine, get_schema_version, get_session
+from app.core.database import engine, get_schema_version, get_session, init_db
 from app.core.models import BackupRecord, ExportConfig, Playlist, UnifiedTrack
-from app.core.security import SecurityValidationError, validate_authorized_audio_path
+from app.core.security import (
+    SecurityValidationError,
+    open_authorized_audio_fd,
+    validate_authorized_audio_path,
+    validate_authorized_audio_path_with_identity,
+)
 from app.engines.audio_analyzer import AudioAnalyzer
 from app.engines.backup_engine import BackupEngine
 from app.engines.deduplicator import Deduplicator
@@ -174,9 +182,20 @@ def logout_admin_session(request: Request, response: Response):
     client_host = request.client.host if request.client else None
     if not is_same_origin(request.headers, request_scheme=request.url.scheme, client_host=client_host):
         raise HTTPException(status_code=403, detail="Origem não permitida para logout.")
-    get_token_manager().revoke_session_cookie(request.cookies.get(ADMIN_SESSION_COOKIE))
+    cookie_val = request.cookies.get(ADMIN_SESSION_COOKIE)
     response.delete_cookie(key=ADMIN_SESSION_COOKIE, path="/")
     response.delete_cookie(key=CSRF_COOKIE, path="/")
+    try:
+        get_token_manager().revoke_session_cookie(cookie_val)
+    except sqlite3.Error as exc:
+        logging.getLogger("omniplaylist.auth").error("Failed persisting logout revocation to SQLite: %s", exc)
+        err_resp = JSONResponse(
+            status_code=503,
+            content={"authenticated": False, "detail": "Falha ao persistir revogação de sessão no banco."},
+        )
+        err_resp.delete_cookie(key=ADMIN_SESSION_COOKIE, path="/")
+        err_resp.delete_cookie(key=CSRF_COOKIE, path="/")
+        return err_resp
     return {"authenticated": False}
 
 
@@ -224,6 +243,7 @@ def restore_admin_backup(backup_id: int, session: Session = Depends(get_session)
     ok, message = backup_engine.restore_backup(zip_path, target_engine=engine, expected_sha256=expected_sha)
     if not ok:
         raise HTTPException(status_code=400, detail=message)
+    init_db(engine)
     return {"restored": True, "backup_id": backup_id, "message": message}
 
 
@@ -285,29 +305,85 @@ def export_playlist(config: ExportConfig, session: Session = Depends(get_session
 
 
 @router.get("/audio/stream/{track_id}", dependencies=[Depends(require_read_access)])
-def stream_audio(track_id: int, session: Session = Depends(get_session)):
-    """Stream validated local audio file from authorized media directories only."""
+def stream_audio(track_id: int, request: Request, session: Session = Depends(get_session)):
+    """Stream validated local audio file from an OS-safe FD with optional HTTP Range support."""
     track = session.get(UnifiedTrack, track_id)
     if not track:
         raise HTTPException(status_code=404, detail="Track not found")
     if not track.local_path:
         raise HTTPException(status_code=404, detail="Audio file not downloaded locally")
 
+    allowed_dirs = get_settings().authorized_media_dirs()
     try:
-        safe_path, mime_type = validate_authorized_audio_path(
+        safe_path, mime_type, identity = validate_authorized_audio_path_with_identity(
             track.local_path,
-            get_settings().authorized_media_dirs(),
+            allowed_dirs,
             check_magic_bytes=True,
         )
+        fd = open_authorized_audio_fd(safe_path, allowed_dirs, expected_identity=identity)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Audio file not downloaded locally") from exc
     except SecurityValidationError as sec_err:
         raise HTTPException(status_code=403, detail=str(sec_err)) from sec_err
 
-    return FileResponse(
-        path=safe_path,
+    try:
+        total_size = os.fstat(fd).st_size
+        start = 0
+        end = max(0, total_size - 1)
+        status_code = 200
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Disposition": f'inline; filename="{safe_path.name}"',
+        }
+
+        range_header = request.headers.get("range")
+        if range_header and total_size > 0:
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+            if not m or (not m.group(1) and not m.group(2)):
+                os.close(fd)
+                raise HTTPException(status_code=416, detail="Invalid Range header")
+            if m.group(1):
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else total_size - 1
+            else:
+                suffix_len = int(m.group(2))
+                start = max(0, total_size - suffix_len)
+                end = total_size - 1
+            if start >= total_size or end < start:
+                os.close(fd)
+                raise HTTPException(status_code=416, detail="Requested range not satisfiable")
+            end = min(end, total_size - 1)
+            status_code = 206
+            headers["Content-Range"] = f"bytes {start}-{end}/{total_size}"
+
+        content_length = (end - start + 1) if total_size > 0 else 0
+        headers["Content-Length"] = str(content_length)
+    except HTTPException:
+        raise
+    except Exception:
+        os.close(fd)
+        raise
+
+    def _iter_fd(owned_fd: int, offset: int, remaining_len: int):
+        try:
+            with os.fdopen(owned_fd, "rb") as fh:
+                if offset > 0:
+                    fh.seek(offset)
+                rem = remaining_len
+                while rem > 0:
+                    chunk = fh.read(min(65536, rem))
+                    if not chunk:
+                        break
+                    rem -= len(chunk)
+                    yield chunk
+        finally:
+            pass
+
+    return StreamingResponse(
+        _iter_fd(fd, start, content_length),
+        status_code=status_code,
         media_type=mime_type,
-        filename=safe_path.name,
+        headers=headers,
     )
 
 
@@ -396,6 +472,7 @@ async def analyze_library(background: BackgroundTasks, force: bool = False):
         stats = await tech_engine.analyze_library(
             session_factory=lambda: Session(engine),
             force=force,
+            allowed_dirs=get_settings().authorized_media_dirs(),
         )
         await ws_manager.broadcast(
             {
@@ -489,6 +566,7 @@ async def analyze_library_musical(background: BackgroundTasks, force: bool = Fal
         stats = await musical_engine.analyze_library(
             session_factory=lambda: Session(engine),
             force=force,
+            allowed_dirs=get_settings().authorized_media_dirs(),
         )
         await ws_manager.broadcast(
             {

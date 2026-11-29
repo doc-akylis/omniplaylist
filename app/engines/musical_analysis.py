@@ -11,6 +11,7 @@ import numpy as np
 from sqlmodel import Session, select
 
 from app.core.models import UnifiedTrack
+from app.core.security import SecurityValidationError, validate_authorized_audio_path
 from app.engines.audio_analyzer import AudioAnalyzer
 
 # Krumhansl-Schmuckler (1990) tonal key profiles
@@ -329,6 +330,7 @@ class MusicalAnalysisEngine:
         progress_callback: Callable[[int, int, str], Any] | None = None,
         force: bool = False,
         batch_size: int = 20,
+        allowed_dirs: list[Path] | None = None,
     ) -> dict[str, int]:
         """Process all tracks with local_path in controlled async batches."""
         stats = {"analyzed": 0, "skipped": 0, "errors": 0}
@@ -345,9 +347,14 @@ class MusicalAnalysisEngine:
                     with session_factory() as session:
                         track = session.get(UnifiedTrack, track_id)
                         if track:
+                            if allowed_dirs is not None and track.local_path:
+                                validate_authorized_audio_path(track.local_path, allowed_dirs, check_magic_bytes=True)
                             ok = await self.analyze_and_persist(track, session, force=force)
                             return "analyzed" if ok else "skipped"
                         return "skipped"
+                except (SecurityValidationError, FileNotFoundError) as sec_err:
+                    print(f"[MusicalAnalysis] Blocked invalid path for track {track_id}: {sec_err}")
+                    return "error"
                 except Exception as e:
                     print(f"[MusicalAnalysis] Error analyzing track {track_id}: {e}")
                     return "error"

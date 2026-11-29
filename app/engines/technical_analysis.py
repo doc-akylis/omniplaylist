@@ -13,6 +13,7 @@ from sqlmodel import Session, select
 
 from app.config import get_settings
 from app.core.models import UnifiedTrack
+from app.core.security import SecurityValidationError, validate_authorized_audio_path
 
 
 @dataclass
@@ -510,6 +511,7 @@ class TechnicalAnalysisEngine:
         progress_callback: Callable[[int, int, str], Any] | None = None,
         force: bool = False,
         batch_size: int = 50,
+        allowed_dirs: list[Path] | None = None,
     ) -> dict[str, int]:
         """Processa todos os tracks com local_path em lotes assíncronos"""
         stats = {"analyzed": 0, "skipped": 0, "errors": 0}
@@ -531,11 +533,18 @@ class TechnicalAnalysisEngine:
                     with session_factory() as session:
                         track = session.get(UnifiedTrack, track_id)
                         if track:
+                            if allowed_dirs is not None and track.local_path:
+                                validate_authorized_audio_path(track.local_path, allowed_dirs, check_magic_bytes=True)
+                            if allowed_dirs is not None and track.local_path:
+                                validate_authorized_audio_path(track.local_path, allowed_dirs, check_magic_bytes=True)
                             result = await self.analyze_and_persist(track, session, force)
                             if result:
                                 return "analyzed"
                             else:
                                 return "skipped"
+                except (SecurityValidationError, FileNotFoundError) as sec_err:
+                    print(f"[TechnicalAnalysis] Blocked invalid path for track {track_id}: {sec_err}")
+                    return "error"
                 except Exception as e:
                     print(f"[TechnicalAnalysis] Error analyzing track {track_id}: {e}")
                     return "error"
@@ -544,7 +553,7 @@ class TechnicalAnalysisEngine:
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
             for r in results:
-                if isinstance(r, Exception):
+                if isinstance(r, Exception) or r == "error":
                     stats["errors"] += 1
                 elif r == "analyzed":
                     stats["analyzed"] += 1
