@@ -40,12 +40,27 @@ npm install
 npm run build
 cd ..
 
-# 3. Rodar a suíte completa de testes
+# 3. Rodar a suíte completa de testes e linters
+.venv\Scripts\python.exe -m ruff check .
 .venv\Scripts\python.exe -m pytest -v
 
-# 4. Iniciar a aplicação
+# 4. Iniciar a aplicação (bind padrão seguro em 127.0.0.1:8000)
 .\iniciar.bat
 # ou: .venv\Scripts\python.exe main.py
 ```
 
-Acesse no navegador: **`http://localhost:8000`**
+Acesse no navegador: **`http://127.0.0.1:8000`**
+
+---
+
+## Segurança Local, Autenticação Admin, Backups e CI (Hardening 2.2)
+
+- **Política de Exposição:** O servidor faz bind padrão em `127.0.0.1` (`LOCAL_ONLY`). Exposição em rede local exige explicitamente `ALLOW_LAN=true` no `.env`. `DEBUG` é `false` por padrão.
+- **Token Administrativo & CSRF:** Operações mutáveis, credenciais e backups exigem cabeçalho `X-Admin-Token` ou sessão HttpOnly (`/api/auth/session` + `X-CSRF-Token` double-submit + proteção de origem). Para inspecionar ou rotacionar o token local:
+  ```powershell
+  .venv\Scripts\python.exe -m app.core.auth show-status
+  .venv\Scripts\python.exe -m app.core.auth rotate-token --reveal
+  ```
+- **Credenciais e Backups Seguros:** `POST /api/sources/credentials` e `/api/settings/providers` validam whitelist de chaves e gravam `.env` atomicamente com lock e mascaramento em logs. Backups (`BackupEngine` / `/api/admin/backups`) usam snapshot online SQLite com manifesto SHA-256, excluem explicitamente `.env`/tokens/cookies e criam snapshot pré-restauração com rollback automático.
+- **Streaming & SSRF:** `GET /api/audio/stream/{track_id}` restringe mídia a `DOWNLOAD_DIR` / `ALLOWED_MEDIA_DIRS`, bloqueia traversal/symlinks e valida magic bytes. Clientes HTTP externos usam `SSRFSafeAsyncTransport` (`app/core/security.py`).
+- **CI:** Pipeline automatizado em `.github/workflows/ci.yml` executando Ruff, Pytest, `oxlint`, `tsc -b --noEmit`, `vite build` e higiene de repositório.

@@ -5,9 +5,24 @@ from app.engines.search_engine import GlobalSearchEngine, SearchQueryCriteria
 def test_global_search_multi_criteria():
     engine = GlobalSearchEngine()
     tracks = [
-        UnifiedTrack(id=1, title="Rock Track", artist="Bon Jovi", release_year=1986, bpm=130.0, key="8A", local_path="a.mp3"),
+        UnifiedTrack(
+            id=1,
+            title="Rock Track",
+            artist="Bon Jovi",
+            release_year=1986,
+            bpm=130.0,
+            key="8A",
+            local_path="a.mp3",
+        ),
         UnifiedTrack(id=2, title="Pop Song", artist="Madonna", release_year=1984, bpm=115.0, key="9A"),
-        UnifiedTrack(id=3, title="Modern Electronic", artist="Skrillex", release_year=2023, bpm=140.0, key="8A"),
+        UnifiedTrack(
+            id=3,
+            title="Modern Electronic",
+            artist="Skrillex",
+            release_year=2023,
+            bpm=140.0,
+            key="8A",
+        ),
     ]
 
     # Test BPM + Year range

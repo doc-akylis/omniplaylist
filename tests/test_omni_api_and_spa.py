@@ -77,7 +77,10 @@ def isolated_api_client(tmp_path: Path, monkeypatch):
                                 "id": 99001,
                                 "title": "Strobe",
                                 "artist": {"name": "deadmau5"},
-                                "album": {"title": "For Lack of a Better Name", "cover_xl": "https://dz.cdn/strobe.jpg"},
+                                "album": {
+                                    "title": "For Lack of a Better Name",
+                                    "cover_xl": "https://dz.cdn/strobe.jpg",
+                                },
                                 "duration": 637,
                                 "isrc": "USUL10900123",
                                 "preview": "https://dz.cdn/strobe.mp3",
@@ -142,7 +145,7 @@ def isolated_api_client(tmp_path: Path, monkeypatch):
     return TestClient(app)
 
 
-def test_omni_search_and_import_online(isolated_api_client: TestClient):
+def test_omni_search_and_import_online(isolated_api_client: TestClient, admin_headers: dict[str, str]):
     res = isolated_api_client.get("/api/search/omni?q=Strobe&mode=all")
     assert res.status_code == 200
     data = res.json()
@@ -154,14 +157,18 @@ def test_omni_search_and_import_online(isolated_api_client: TestClient):
     assert "itunes" in hit["sources"]
     assert "lrclib" in hit["sources"]
 
-    imp = isolated_api_client.post("/api/tracks/import-online", json={**hit, "enrich": True})
+    imp = isolated_api_client.post(
+        "/api/tracks/import-online",
+        json={**hit, "enrich": True},
+        headers=admin_headers,
+    )
     assert imp.status_code == 200
     imp_data = imp.json()
     assert imp_data["status"] == "imported"
     assert imp_data["track"]["isrc"] == "USUL10900123"
 
 
-def test_providers_health_discovery_and_patch(isolated_api_client: TestClient):
+def test_providers_health_discovery_and_patch(isolated_api_client: TestClient, admin_headers: dict[str, str]):
     health = isolated_api_client.get("/api/health/providers")
     assert health.status_code == 200
     hdata = health.json()
@@ -173,7 +180,11 @@ def test_providers_health_discovery_and_patch(isolated_api_client: TestClient):
     assert disc.status_code == 200
     assert disc.json()["seed_track"]["title"] == "Local Groove"
 
-    patch_res = isolated_api_client.patch("/api/tracks/1", json={"key": "Am"})
+    patch_res = isolated_api_client.patch(
+        "/api/tracks/1",
+        json={"key": "Am"},
+        headers=admin_headers,
+    )
     assert patch_res.status_code == 200
     assert patch_res.json()["camelot_code"] == "8A"
 
@@ -190,5 +201,5 @@ def test_spa_serves_built_react_index():
     for route in ["/", "/dj-mode", "/audio-inspector", "/search", "/library", "/settings"]:
         r = client.get(route)
         assert r.status_code == 200
-        assert "OmniPlaylist 2.0" in r.text
+        assert "OmniPlaylist 2.2" in r.text
         assert "/assets/" in r.text

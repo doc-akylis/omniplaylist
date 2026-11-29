@@ -1,4 +1,3 @@
-import asyncio
 import wave
 from pathlib import Path
 
@@ -7,8 +6,7 @@ import numpy as np
 import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from app.core.models import AudioProcessingHistory, AudioProvenance, DownloadJob, UnifiedTrack
-from app.engines.audio_quality_intelligence import AudioQualityIntelligenceEngine
+from app.core.models import AudioProcessingHistory, AudioProvenance, UnifiedTrack
 from app.engines.conversion_engine import ConversionEngine
 from app.engines.download_studio import AuthorizedSourceProvider, DownloadStudioEngine
 from app.engines.tagging_engine import TaggingEngine
@@ -120,7 +118,12 @@ def test_upgrade_engine_decisions(tmp_path: Path):
     assert ev4.decision == "DIFFERENT_VERSION"
 
     # 5. Unverified source
-    cand_unv = CandidateSource(title="Midnight City", artist="M83", verified_source=False, origin_classification="UNKNOWN_SOURCE")
+    cand_unv = CandidateSource(
+        title="Midnight City",
+        artist="M83",
+        verified_source=False,
+        origin_classification="UNKNOWN_SOURCE",
+    )
     ev5 = ue.evaluate_upgrade(existing_256, cand_unv)
     assert ev5.decision == "SOURCE_UNVERIFIED"
 
@@ -207,7 +210,9 @@ async def test_download_studio_profiles_tagging_atomic_replace_and_retry(tmp_pat
     for prof_id in ("MP3_320", "WAV_24", "AAC_256"):
         res = await conv.convert_file(src_wav, tmp_path / f"out_{prof_id}", profile_id=prof_id, output_stem="sample")
         assert res.success is True and res.output_path is not None and res.output_path.exists()
-        ok, _ = tagger.apply_tags(res.output_path, UnifiedTrack(title="Tag", artist="Art", bpm=120.0, camelot_code="8A"))
+        ok, _ = tagger.apply_tags(
+            res.output_path, UnifiedTrack(title="Tag", artist="Art", bpm=120.0, camelot_code="8A")
+        )
         assert ok is True
 
 
@@ -248,7 +253,13 @@ async def test_download_rollback_on_failure_and_cancellation(tmp_path: Path, dl_
         j2 = studio.enqueue_job(
             s,
             1,
-            CandidateSource(source_url="https://example.com/a.wav", title="Safe Track", artist="Safe", codec="wav", origin_classification="LOSSLESS_SOURCE"),
+            CandidateSource(
+                source_url="https://example.com/a.wav",
+                title="Safe Track",
+                artist="Safe",
+                codec="wav",
+                origin_classification="LOSSLESS_SOURCE",
+            ),
             profile="ORIGINAL",
         )
         cancelled = studio.cancel_job(j2.id, s)

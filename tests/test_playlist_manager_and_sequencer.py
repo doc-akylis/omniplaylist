@@ -1,10 +1,11 @@
-from pathlib import Path
 import wave
+from pathlib import Path
+
 import numpy as np
 import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from app.core.models import ExportFormat, Playlist, UnifiedTrack
+from app.core.models import ExportFormat, UnifiedTrack
 from app.engines.dj_intelligence import DJIntelligenceEngine, SequencerConfig
 from app.engines.exporter import PlaylistExporter
 from app.engines.playlist_manager import PlaylistManagerEngine
@@ -40,9 +41,38 @@ def test_playlist_crud_nn_reorder_sort_metrics_and_export(tmp_path: Path, pl_db)
     wav2 = _make_wav(tmp_path / "t2.wav")
 
     with Session(pl_db) as s:
-        t1 = UnifiedTrack(title="Alpha", artist="Art A", bpm=128.0, camelot_code="8A", energy=0.7, duration_ms=200000, local_path=str(wav1), integrated_lufs=-9.0, car_audio_score=90.0)
-        t2 = UnifiedTrack(title="Beta", artist="Art B", bpm=124.0, camelot_code="9A", energy=0.5, duration_ms=180000, local_path=str(wav2), integrated_lufs=-10.0, car_audio_score=85.0)
-        t3 = UnifiedTrack(title="Missing Preview", artist="Art C", bpm=None, camelot_code=None, energy=None, duration_ms=30000, is_preview=True, local_path=str(tmp_path / "missing.mp3"))
+        t1 = UnifiedTrack(
+            title="Alpha",
+            artist="Art A",
+            bpm=128.0,
+            camelot_code="8A",
+            energy=0.7,
+            duration_ms=200000,
+            local_path=str(wav1),
+            integrated_lufs=-9.0,
+            car_audio_score=90.0,
+        )
+        t2 = UnifiedTrack(
+            title="Beta",
+            artist="Art B",
+            bpm=124.0,
+            camelot_code="9A",
+            energy=0.5,
+            duration_ms=180000,
+            local_path=str(wav2),
+            integrated_lufs=-10.0,
+            car_audio_score=85.0,
+        )
+        t3 = UnifiedTrack(
+            title="Missing Preview",
+            artist="Art C",
+            bpm=None,
+            camelot_code=None,
+            energy=None,
+            duration_ms=30000,
+            is_preview=True,
+            local_path=str(tmp_path / "missing.mp3"),
+        )
         s.add_all([t1, t2, t3])
         s.commit()
         for t in (t1, t2, t3):
@@ -88,10 +118,38 @@ def test_smart_sequencer_modes_constraints_explainability_and_restore(pl_db):
     dj = DJIntelligenceEngine()
 
     with Session(pl_db) as s:
-        t1 = UnifiedTrack(title="Opener", artist="A1", bpm=120.0, camelot_code="8A", energy=0.45, genres_raw="deep house")
-        t2 = UnifiedTrack(title="Builder", artist="A2", bpm=123.0, camelot_code="9A", energy=0.65, genres_raw="deep house")
-        t3 = UnifiedTrack(title="Peak", artist="A3", bpm=126.0, camelot_code="10A", energy=0.88, genres_raw="tech house")
-        t4 = UnifiedTrack(title="Banned", artist="A1", bpm=140.0, camelot_code="2B", energy=0.95, genres_raw="techno")
+        t1 = UnifiedTrack(
+            title="Opener",
+            artist="A1",
+            bpm=120.0,
+            camelot_code="8A",
+            energy=0.45,
+            genres_raw="deep house",
+        )
+        t2 = UnifiedTrack(
+            title="Builder",
+            artist="A2",
+            bpm=123.0,
+            camelot_code="9A",
+            energy=0.65,
+            genres_raw="deep house",
+        )
+        t3 = UnifiedTrack(
+            title="Peak",
+            artist="A3",
+            bpm=126.0,
+            camelot_code="10A",
+            energy=0.88,
+            genres_raw="tech house",
+        )
+        t4 = UnifiedTrack(
+            title="Banned",
+            artist="A1",
+            bpm=140.0,
+            camelot_code="2B",
+            energy=0.95,
+            genres_raw="techno",
+        )
         t5 = UnifiedTrack(title="NoData", artist="A4", bpm=None, camelot_code=None, energy=None)
         s.add_all([t1, t2, t3, t4, t5])
         s.commit()

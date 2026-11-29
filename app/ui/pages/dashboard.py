@@ -22,8 +22,12 @@ def render_dashboard_page():
                 )
 
             with ui.row().classes("gap-3"):
-                ui.button("Smart DJ", icon="auto_awesome", on_click=lambda: ui.navigate.to("/smart-dj")).props("color=primary no-caps")
-                ui.button("Buscar Músicas", icon="search", on_click=lambda: ui.navigate.to("/search")).props("color=secondary no-caps")
+                ui.button("Smart DJ", icon="auto_awesome", on_click=lambda: ui.navigate.to("/smart-dj")).props(
+                    "color=primary no-caps"
+                )
+                ui.button("Buscar Músicas", icon="search", on_click=lambda: ui.navigate.to("/search")).props(
+                    "color=secondary no-caps"
+                )
 
         # Database queries for widgets
         with Session(engine) as session:
@@ -32,10 +36,7 @@ def render_dashboard_page():
             recent_tracks = all_tracks[:6]
             offline_tracks = [t for t in all_tracks if t.local_path]
             raw_playlists = session.exec(select(Playlist)).all()
-            playlists_data = [
-                {"id": p.id, "name": p.name, "count": len(p.tracks)}
-                for p in raw_playlists
-            ]
+            playlists_data = [{"id": p.id, "name": p.name, "count": len(p.tracks)} for p in raw_playlists]
 
         # Quick Stats Overview Row
         with ui.row().classes("w-full gap-4 mb-6"):
@@ -63,19 +64,25 @@ def render_dashboard_page():
                     with ui.row().classes("items-center gap-2"):
                         ui.icon("history", color="primary")
                         ui.label("Adicionadas Recentemente").classes("text-lg font-bold text-white")
-                    ui.button("Ver Todas", on_click=lambda: ui.navigate.to("/library")).props("flat dense color=primary no-caps")
+                    ui.button("Ver Todas", on_click=lambda: ui.navigate.to("/library")).props(
+                        "flat dense color=primary no-caps"
+                    )
 
                 if not recent_tracks:
                     ui.label("Nenhuma música cadastrada ainda.").classes("text-sm text-gray-400 py-4")
                 else:
                     for t in recent_tracks:
-                        with ui.row().classes("w-full items-center justify-between p-2 rounded-lg bg-[#222] hover:bg-[#282828] transition-colors"):
+                        with ui.row().classes(
+                            "w-full items-center justify-between p-2 rounded-lg bg-[#222] hover:bg-[#282828] transition-colors"
+                        ):
                             with ui.row().classes("items-center gap-3"):
                                 cover = t.cover_url or "https://placehold.co/40x40/181818/1DB954?text=%E2%99%AC"
                                 ui.image(cover).classes("w-10 h-10 rounded-md object-cover")
                                 with ui.column().classes("gap-0"):
                                     ui.label(t.title).classes("text-sm font-semibold text-white truncate max-w-[280px]")
-                                    ui.label(f"{t.artist} • {t.album or 'Single'}").classes("text-xs text-gray-400 truncate max-w-[280px]")
+                                    ui.label(f"{t.artist} • {t.album or 'Single'}").classes(
+                                        "text-xs text-gray-400 truncate max-w-[280px]"
+                                    )
 
                             with ui.row().classes("items-center gap-2"):
                                 if t.bpm:
@@ -94,16 +101,38 @@ def render_dashboard_page():
                     ui.label("Atalhos Rápidos").classes("text-lg font-bold text-white")
 
                 with ui.column().classes("w-full gap-2"):
-                    with ui.button("Gerar Set no Smart DJ", on_click=lambda: ui.navigate.to("/smart-dj")).classes("w-full justify-start").props("flat color=white no-caps align=left"):
+                    with (
+                        ui.button("Gerar Set no Smart DJ", on_click=lambda: ui.navigate.to("/smart-dj"))
+                        .classes("w-full justify-start")
+                        .props("flat color=white no-caps align=left")
+                    ):
                         ui.icon("auto_awesome", color="primary").classes("mr-2")
 
-                    with ui.button("Preparar Set no Modo DJ", on_click=lambda: ui.navigate.to("/dj-mode")).classes("w-full justify-start").props("flat color=white no-caps align=left"):
+                    with (
+                        ui.button("Preparar Set no Modo DJ", on_click=lambda: ui.navigate.to("/dj-mode"))
+                        .classes("w-full justify-start")
+                        .props("flat color=white no-caps align=left")
+                    ):
                         ui.icon("album", color="accent").classes("mr-2")
 
-                    with ui.button("Auditar Biblioteca (Inspector)", on_click=lambda: ui.navigate.to("/audio-inspector")).classes("w-full justify-start").props("flat color=white no-caps align=left"):
+                    with (
+                        ui.button(
+                            "Auditar Biblioteca (Inspector)",
+                            on_click=lambda: ui.navigate.to("/audio-inspector"),
+                        )
+                        .classes("w-full justify-start")
+                        .props("flat color=white no-caps align=left")
+                    ):
                         ui.icon("troubleshoot", color="info").classes("mr-2")
 
-                    with ui.button("Sincronizar Pen Drive (Smart Sync)", on_click=lambda: ui.navigate.to("/smart-sync")).classes("w-full justify-start").props("flat color=white no-caps align=left"):
+                    with (
+                        ui.button(
+                            "Sincronizar Pen Drive (Smart Sync)",
+                            on_click=lambda: ui.navigate.to("/smart-sync"),
+                        )
+                        .classes("w-full justify-start")
+                        .props("flat color=white no-caps align=left")
+                    ):
                         ui.icon("usb", color="warning").classes("mr-2")
 
                 ui.separator().classes("bg-[#2A2A2A]")

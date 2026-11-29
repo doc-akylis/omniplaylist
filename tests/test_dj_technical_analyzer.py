@@ -9,7 +9,7 @@ from sqlmodel import Session, SQLModel, create_engine
 
 from app.api import routes as base_routes
 from app.api import v21_routes
-from app.core.models import Playlist, UnifiedTrack
+from app.core.models import UnifiedTrack
 from app.engines.dj_intelligence import DJIntelligenceEngine
 from app.engines.download_studio import AuthorizedSourceProvider, DownloadStudioEngine
 from app.engines.upgrade_engine import CandidateSource
@@ -83,8 +83,13 @@ def test_transition_analysis_eq_assist_and_ab_comparison():
 
 
 @pytest.mark.asyncio
-async def test_end_to_end_v21_workflow(tmp_path: Path):
-    """Validate integrated workflow: create/analyze -> upgrade/download -> playlist -> sequence -> transition -> dashboard."""
+async def test_end_to_end_v21_workflow(tmp_path: Path, monkeypatch, admin_headers):
+    """Validate E2E workflow: create/analyze -> upgrade/download -> playlist -> sequence -> transition."""
+    monkeypatch.setenv("ALLOWED_MEDIA_DIRS", str(tmp_path))
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+
     db_file = tmp_path / "e2e_v21.db"
     eng = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
     SQLModel.metadata.create_all(eng)
@@ -100,8 +105,23 @@ async def test_end_to_end_v21_workflow(tmp_path: Path):
 
     try:
         with Session(eng) as s:
-            t1 = UnifiedTrack(title="E2E One", artist="Artist 1", bpm=124.0, camelot_code="8A", energy=0.7, local_path=str(wav_a))
-            t2 = UnifiedTrack(title="E2E Two", artist="Artist 2", bpm=125.0, camelot_code="9A", energy=0.8, is_preview=True, local_path=str(wav_b))
+            t1 = UnifiedTrack(
+                title="E2E One",
+                artist="Artist 1",
+                bpm=124.0,
+                camelot_code="8A",
+                energy=0.7,
+                local_path=str(wav_a),
+            )
+            t2 = UnifiedTrack(
+                title="E2E Two",
+                artist="Artist 2",
+                bpm=125.0,
+                camelot_code="9A",
+                energy=0.8,
+                is_preview=True,
+                local_path=str(wav_b),
+            )
             s.add_all([t1, t2])
             s.commit()
             s.refresh(t1)
@@ -109,8 +129,8 @@ async def test_end_to_end_v21_workflow(tmp_path: Path):
             id1, id2 = t1.id, t2.id
 
         # 1. Analyze quality on both tracks
-        q1 = client.post(f"/api/tracks/{id1}/analyze-quality?force=true")
-        q2 = client.post(f"/api/tracks/{id2}/analyze-quality?force=true")
+        q1 = client.post(f"/api/tracks/{id1}/analyze-quality?force=true", headers=admin_headers)
+        q2 = client.post(f"/api/tracks/{id2}/analyze-quality?force=true", headers=admin_headers)
         assert q1.status_code == 200 and q2.status_code == 200
         assert q1.json()["quality_intelligence"]["source_classification"] == "LOSSLESS_SOURCE"
 
@@ -136,20 +156,36 @@ async def test_end_to_end_v21_workflow(tmp_path: Path):
         assert done is not None and done.status == "COMPLETED"
 
         # 3. Create playlist, reorder, preview & apply smart sequence
-        pl_res = client.post("/api/playlists", json={"name": "E2E Set", "track_ids": [id2, id1]})
+        pl_res = client.post(
+            "/api/playlists",
+            json={"name": "E2E Set", "track_ids": [id2, id1]},
+            headers=admin_headers,
+        )
         assert pl_res.status_code == 200
         pl_id = pl_res.json()["id"]
 
-        seq_prev = client.post(f"/api/playlists/{pl_id}/sequence/preview", json={"mode": "harmonic_flow"})
+        seq_prev = client.post(
+            f"/api/playlists/{pl_id}/sequence/preview",
+            json={"mode": "harmonic_flow"},
+            headers=admin_headers,
+        )
         assert seq_prev.status_code == 200
         ordered_ids = [t["id"] for t in seq_prev.json()["ordered_tracks"]]
         assert len(ordered_ids) == 2
 
-        seq_apply = client.post(f"/api/playlists/{pl_id}/sequence/apply", json={"ordered_track_ids": ordered_ids})
+        seq_apply = client.post(
+            f"/api/playlists/{pl_id}/sequence/apply",
+            json={"ordered_track_ids": ordered_ids},
+            headers=admin_headers,
+        )
         assert seq_apply.status_code == 200 and seq_apply.json()["can_restore"] is True
 
         # 4. Transition analysis + A/B compare + Quality Dashboard
-        tr_res = client.post("/api/dj/transition-analysis", json={"track_a_id": id1, "track_b_id": id2})
+        tr_res = client.post(
+            "/api/dj/transition-analysis",
+            json={"track_a_id": id1, "track_b_id": id2},
+            headers=admin_headers,
+        )
         assert tr_res.status_code == 200
         assert tr_res.json()["is_harmonic_compatible"] is True
 

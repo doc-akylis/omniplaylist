@@ -1,11 +1,10 @@
-import pytest
-import asyncio
 import subprocess
 from pathlib import Path
-from sqlmodel import Session, SQLModel, create_engine, delete, select
+
+import pytest
+from sqlmodel import Session, create_engine, delete, select
 
 import app.core.database as db_module
-import app.engines.technical_analysis as tech_module
 from app.core.models import UnifiedTrack
 from app.engines.technical_analysis import TechnicalAnalysisEngine, _resolve_ffmpeg_binary
 
@@ -30,17 +29,23 @@ def setup_database(tmp_path_factory):
             yield session
 
     mp.setattr(db_module, "get_session", _test_get_session)
-    mp.setattr(tech_module, "get_session", _test_get_session)
 
     db_module.init_db()
     with _test_engine.connect() as conn:
         cursor = conn.exec_driver_sql("PRAGMA table_info(unifiedtrack)")
         cols = {row[1] for row in cursor.fetchall()}
         required = {
-            "true_peak_dbfs", "dynamic_range_db", "crest_factor_db",
-            "silence_start_ms", "silence_end_ms", "loudness_range_lu",
-            "momentary_lufs", "short_term_lufs", "clipping_count",
-            "analysis_version", "analyzed_at"
+            "true_peak_dbfs",
+            "dynamic_range_db",
+            "crest_factor_db",
+            "silence_start_ms",
+            "silence_end_ms",
+            "loudness_range_lu",
+            "momentary_lufs",
+            "short_term_lufs",
+            "clipping_count",
+            "analysis_version",
+            "analyzed_at",
         }
         assert required.issubset(cols), f"Missing columns: {required - cols}"
 
@@ -69,12 +74,19 @@ def sample_wav(tmp_path: Path) -> Path:
     ffmpeg = _get_ffmpeg_path()
     wav_path = tmp_path / "test_tone.wav"
     cmd = [
-        ffmpeg, "-y", "-f", "lavfi",
-        "-i", "sine=frequency=440:duration=5:sample_rate=44100",
-        "-af", "volume=-20dB",
-        "-ac", "2",
-        "-c:a", "pcm_s16le",
-        str(wav_path)
+        ffmpeg,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=5:sample_rate=44100",
+        "-af",
+        "volume=-20dB",
+        "-ac",
+        "2",
+        "-c:a",
+        "pcm_s16le",
+        str(wav_path),
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if result.returncode != 0:
@@ -90,12 +102,21 @@ def sample_mp3(tmp_path: Path) -> Path:
     ffmpeg = _get_ffmpeg_path()
     mp3_path = tmp_path / "test_tone.mp3"
     cmd = [
-        ffmpeg, "-y", "-f", "lavfi",
-        "-i", "sine=frequency=440:duration=3:sample_rate=44100",
-        "-af", "volume=-15dB",
-        "-ac", "2",
-        "-c:a", "libmp3lame", "-b:a", "128k",
-        str(mp3_path)
+        ffmpeg,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=3:sample_rate=44100",
+        "-af",
+        "volume=-15dB",
+        "-ac",
+        "2",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "128k",
+        str(mp3_path),
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if result.returncode != 0:
@@ -110,13 +131,25 @@ def silent_wav(tmp_path: Path) -> Path:
     ffmpeg = _get_ffmpeg_path()
     wav_path = tmp_path / "silent_test.wav"
     cmd = [
-        ffmpeg, "-y", "-f", "lavfi",
-        "-i", "anullsrc=r=44100:cl=stereo:d=1",
-        "-f", "lavfi", "-i", "sine=frequency=440:duration=2:sample_rate=44100",
-        "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=1",
-        "-filter_complex", "[0:a][1:a][2:a]concat=n=3:v=0:a=1,volume=-10dB",
-        "-c:a", "pcm_s16le",
-        str(wav_path)
+        ffmpeg,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=44100:cl=stereo:d=1",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=2:sample_rate=44100",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=44100:cl=stereo:d=1",
+        "-filter_complex",
+        "[0:a][1:a][2:a]concat=n=3:v=0:a=1,volume=-10dB",
+        "-c:a",
+        "pcm_s16le",
+        str(wav_path),
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if result.returncode != 0:
@@ -131,11 +164,17 @@ def clipping_wav(tmp_path: Path) -> Path:
     ffmpeg = _get_ffmpeg_path()
     wav_path = tmp_path / "clipping_test.wav"
     cmd = [
-        ffmpeg, "-y", "-f", "lavfi",
-        "-i", "sine=frequency=440:duration=2:sample_rate=44100",
-        "-af", "volume=20dB",  # This will cause clipping
-        "-c:a", "pcm_s16le",
-        str(wav_path)
+        ffmpeg,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=2:sample_rate=44100",
+        "-af",
+        "volume=20dB",  # This will cause clipping
+        "-c:a",
+        "pcm_s16le",
+        str(wav_path),
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if result.returncode != 0:
@@ -360,12 +399,8 @@ class TestAnalyzeLibrary:
         analyzer = TechnicalAnalysisEngine(max_concurrent=2)
 
         with Session(_test_engine) as session:
-            tracks = [
-                UnifiedTrack(title=f"Track {i}", artist="Test", local_path=str(sample_wav))
-                for i in range(3)
-            ] + [
-                UnifiedTrack(title=f"MP3 Track {i}", artist="Test", local_path=str(sample_mp3))
-                for i in range(2)
+            tracks = [UnifiedTrack(title=f"Track {i}", artist="Test", local_path=str(sample_wav)) for i in range(3)] + [
+                UnifiedTrack(title=f"MP3 Track {i}", artist="Test", local_path=str(sample_mp3)) for i in range(2)
             ]
             session.add_all(tracks)
             session.commit()
@@ -420,6 +455,7 @@ class TestFFmpegParsing:
     def test_parse_ebur128_output(self):
         """Test parsing of ebur128 filter output."""
         from app.engines.technical_analysis import TechnicalAnalysisEngine
+
         analyzer = TechnicalAnalysisEngine()
 
         sample_output = """
@@ -441,6 +477,7 @@ class TestFFmpegParsing:
     def test_parse_astats_output(self):
         """Test parsing of astats filter output."""
         from app.engines.technical_analysis import TechnicalAnalysisEngine
+
         analyzer = TechnicalAnalysisEngine()
 
         sample_output = """
@@ -460,6 +497,7 @@ class TestFFmpegParsing:
     def test_parse_silencedetect_output(self):
         """Test parsing of silencedetect filter output."""
         from app.engines.technical_analysis import TechnicalAnalysisEngine
+
         analyzer = TechnicalAnalysisEngine(silence_threshold_db=-50.0)
 
         sample_output = """
@@ -490,6 +528,7 @@ class TestIntegrationWithLocalScanner:
         scan_dir.mkdir()
         test_file = scan_dir / "test.wav"
         import shutil
+
         shutil.copy2(sample_wav, test_file)
 
         scanner = LocalScanner(session_factory=lambda: Session(_test_engine))

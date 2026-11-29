@@ -1,10 +1,9 @@
-import asyncio
 from nicegui import ui
 from sqlmodel import Session, select
 
 from app.core.database import engine
 from app.core.models import Playlist, PlaylistTrackLink, UnifiedTrack
-from app.engines.ai_curator import AICurator, SmartDJFilter, SmartDJResult
+from app.engines.ai_curator import AICurator, SmartDJResult
 from app.ui.layout import main_layout
 from app.ui.player import player
 from app.ui.theme_manager import theme_manager
@@ -33,30 +32,44 @@ def render_smart_dj_page():
                 ui.icon("auto_awesome", color="primary", size="md")
                 ui.label("Descreva a Playlist ou Set Musical").classes("text-xl font-bold text-white")
 
-            prompt_input = ui.textarea(
-                label="Prompt em Linguagem Natural",
-                placeholder="Exemplo: Rock animado anos 80 para treinar com mais de 125 bpm, sem repetir artistas e com transição harmônica.",
-                value="synthwave e eletronica animada anos 80 para dirigir",
-            ).props("dark outlined rows=2").classes("w-full")
+            prompt_input = (
+                ui.textarea(
+                    label="Prompt em Linguagem Natural",
+                    placeholder="Exemplo: Rock animado anos 80 para treinar com mais de 125 bpm, sem repetir artistas e com transição harmônica.",
+                    value="synthwave e eletronica animada anos 80 para dirigir",
+                )
+                .props("dark outlined rows=2")
+                .classes("w-full")
+            )
 
             # Advanced expandable settings
-            with ui.expansion("Filtros Avançados & Parâmetros Opcionais", icon="tune").classes("w-full text-white bg-[#202020] rounded-lg"):
+            with ui.expansion("Filtros Avançados & Parâmetros Opcionais", icon="tune").classes(
+                "w-full text-white bg-[#202020] rounded-lg"
+            ):
                 with ui.row().classes("w-full gap-4 p-3 flex-wrap"):
-                    count_slider = ui.slider(min=5, max=50, value=20).props("label color=primary inline").classes("w-48")
+                    count_slider = (
+                        ui.slider(min=5, max=50, value=20).props("label color=primary inline").classes("w-48")
+                    )
                     ui.label("Quantidade de Músicas").classes("text-xs text-gray-400 self-center")
 
-                    transition_select = ui.select(
-                        {
-                            "combined": "Combinada (BPM + Harmônica Camelot)",
-                            "harmonic": "Harmônica Estrita (Camelot)",
-                            "bpm_progression": "Progressão Gradual de BPM",
-                            "score": "Apenas Relevância de Pontuação",
-                        },
-                        value="combined",
-                        label="Modo de Transição",
-                    ).props("dark outlined dense").classes("w-64")
+                    transition_select = (
+                        ui.select(
+                            {
+                                "combined": "Combinada (BPM + Harmônica Camelot)",
+                                "harmonic": "Harmônica Estrita (Camelot)",
+                                "bpm_progression": "Progressão Gradual de BPM",
+                                "score": "Apenas Relevância de Pontuação",
+                            },
+                            value="combined",
+                            label="Modo de Transição",
+                        )
+                        .props("dark outlined dense")
+                        .classes("w-64")
+                    )
 
-                    unique_artists_cb = ui.checkbox("Sem repetir artistas (um por faixa)", value=False).props("dark color=primary")
+                    unique_artists_cb = ui.checkbox("Sem repetir artistas (um por faixa)", value=False).props(
+                        "dark color=primary"
+                    )
 
             with ui.row().classes("w-full justify-end gap-3 mt-2"):
                 generate_btn = ui.button("Gerar Set com Smart DJ", icon="bolt").props("color=primary no-caps")
@@ -85,7 +98,10 @@ def render_smart_dj_page():
             if not catalog:
                 results_container.clear()
                 with results_container:
-                    ui.notify("Sua biblioteca está vazia. Adicione músicas antes de gerar sets.", type="warning")
+                    ui.notify(
+                        "Sua biblioteca está vazia. Adicione músicas antes de gerar sets.",
+                        type="warning",
+                    )
                 return
 
             filt = curator.parse_prompt_to_filter(p_text)
@@ -108,20 +124,26 @@ def render_smart_dj_page():
                     with ui.row().classes("items-center gap-3"):
                         ui.icon("check_circle", color="positive", size="md")
                         with ui.column().classes("gap-0"):
-                            ui.label(f"Set Gerado: {len(result.tracks)} faixas selecionadas").classes("text-lg font-bold text-white")
-                            dur_min = round(result.total_duration_ms / 60000, 1)
-                            ui.label(f"Duração estimada: {dur_min} min • Média: {result.average_bpm or '—'} BPM • {result.transition_summary}").classes(
-                                "text-xs text-gray-400"
+                            ui.label(f"Set Gerado: {len(result.tracks)} faixas selecionadas").classes(
+                                "text-lg font-bold text-white"
                             )
+                            dur_min = round(result.total_duration_ms / 60000, 1)
+                            ui.label(
+                                f"Duração estimada: {dur_min} min • Média: {result.average_bpm or '—'} BPM • {result.transition_summary}"
+                            ).classes("text-xs text-gray-400")
 
                     with ui.row().classes("gap-2"):
                         ui.button("Regenerar", icon="refresh", on_click=do_generate).props("flat color=white no-caps")
-                        ui.button("Salvar na Biblioteca", icon="save", on_click=save_generated_playlist).props("color=primary no-caps")
+                        ui.button("Salvar na Biblioteca", icon="save", on_click=save_generated_playlist).props(
+                            "color=primary no-caps"
+                        )
 
                 # Track List Items
                 for idx, t in enumerate(result.tracks, 1):
                     reason = result.justifications.get(t.id or idx, "Compatibilidade com os critérios do prompt")
-                    with ui.row().classes(f"w-full {card_cls} items-center justify-between p-3 hover:border-primary transition-all"):
+                    with ui.row().classes(
+                        f"w-full {card_cls} items-center justify-between p-3 hover:border-primary transition-all"
+                    ):
                         # Order number & Cover
                         with ui.row().classes("items-center gap-3"):
                             ui.badge(str(idx), color="secondary").props("dense")
@@ -130,7 +152,9 @@ def render_smart_dj_page():
 
                             with ui.column().classes("gap-0 max-w-[320px]"):
                                 ui.label(t.title).classes("text-sm font-bold text-white truncate")
-                                ui.label(f"{t.artist} {f'• {t.album}' if t.album else ''}").classes("text-xs text-gray-400 truncate")
+                                ui.label(f"{t.artist} {f'• {t.album}' if t.album else ''}").classes(
+                                    "text-xs text-gray-400 truncate"
+                                )
                                 ui.label(f"💡 {reason}").classes("text-[11px] text-primary truncate")
 
                         # Badges

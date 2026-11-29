@@ -1,4 +1,3 @@
-import math
 import subprocess
 import wave
 from pathlib import Path
@@ -7,11 +6,11 @@ import numpy as np
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, SQLModel, create_engine
 
 from app.api import routes as base_routes
 from app.api import v21_routes
-from app.core.models import AudioProcessingHistory, AudioProvenance, UnifiedTrack
+from app.core.models import UnifiedTrack
 from app.engines.audio_quality_intelligence import AudioQualityIntelligenceEngine
 from app.engines.technical_analysis import _resolve_ffmpeg_binary
 
@@ -31,7 +30,7 @@ def _write_wav(
         sig = np.zeros(n, dtype=np.float64)
     else:
         sig = np.zeros(n, dtype=np.float64)
-        for f in (freqs or [100.0, 1000.0, 8000.0, 20200.0]):
+        for f in freqs or [100.0, 1000.0, 8000.0, 20200.0]:
             if f < sr / 2.0:
                 sig += np.sin(2 * np.pi * f * t)
         sig = sig / max(1, len(freqs or [1]))
@@ -124,7 +123,10 @@ async def test_fake_upscale_detection_and_acoustic_false_positive_guard(tmp_path
         rep_fake = await qi.analyze_track_quality(t_fake, s, force=True)
         rep_ac = await qi.analyze_track_quality(t_acoustic, s, force=True)
 
-        assert rep_fake["quality_intelligence"]["upscale_status"] in ("LIKELY_UPSCALE", "SUSPECTED_UPSCALE")
+        assert rep_fake["quality_intelligence"]["upscale_status"] in (
+            "LIKELY_UPSCALE",
+            "SUSPECTED_UPSCALE",
+        )
         assert rep_fake["quality_intelligence"]["is_fake_upscale"] is True
         assert rep_fake["quality_intelligence"]["spectral_cutoff_hz"] < 18500.0
 
@@ -165,8 +167,12 @@ async def test_clipping_silence_corrupted_and_provenance_survival(tmp_path: Path
         assert r_bad["quality_intelligence"]["car_audio_status"] == "POOR"
         assert r_bad["quality_intelligence"]["car_audio_ready"] is False
 
-        # Provenance survival: LOSSY_SOURCE recorded originally remains LOSSY_SOURCE even after converting container to FLAC
-        t_conv = UnifiedTrack(title="Converted", artist="B", local_path=str(_transcode_ffmpeg(clip_wav, tmp_path / "conv.flac", ["-codec:a", "flac"])))
+        # Provenance survival: LOSSY_SOURCE persists even after converting container to FLAC
+        t_conv = UnifiedTrack(
+            title="Converted",
+            artist="B",
+            local_path=str(_transcode_ffmpeg(clip_wav, tmp_path / "conv.flac", ["-codec:a", "flac"])),
+        )
         s.add(t_conv)
         s.commit()
         s.refresh(t_conv)

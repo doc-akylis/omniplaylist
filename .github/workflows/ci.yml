@@ -1,0 +1,87 @@
+name: OmniPlaylist CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  backend-and-security:
+    name: Backend Lint, Tests, Contracts & Security Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify no secret or local database files are tracked in git
+        run: |
+          if git ls-files | grep -E '(^\.env$|\.db$|\.omniplaylist_admin_token$|amazon_cookies\.json$|ytmusic_auth\.json$)'; then
+            echo "ERROR: Sensitive or local database file is tracked in git."
+            exit 1
+          fi
+
+      - name: Scan tracked source files for hardcoded secret patterns
+        run: |
+          if git grep -n -I -E '(AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----)' -- app/ frontend/src/ main.py; then
+            echo "ERROR: Potential hardcoded secret detected in tracked source."
+            exit 1
+          fi
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install Python dependencies (clean install)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Check Python dependency integrity
+        run: python -m pip check
+
+      - name: Run Ruff static analysis
+        run: ruff check .
+
+      - name: Run Security and Backup hardening tests
+        run: pytest -v tests/test_security_hardening.py tests/test_backup_hardening.py tests/test_database_migrations_hardening.py
+
+      - name: Run API and Contract tests
+        run: pytest -v tests/test_api.py tests/test_api_contracts.py tests/test_omni_api_and_spa.py tests/test_v22_provider_contracts.py
+
+      - name: Run full Pytest suite
+        run: pytest -v
+
+  frontend:
+    name: Frontend Audit, Lint, TypeCheck & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit frontend dependencies (high/critical)
+        run: npm audit --audit-level=high
+
+      - name: Lint with oxlint
+        run: npm run lint
+
+      - name: TypeScript typecheck
+        run: npx tsc -b --noEmit
+
+      - name: Production Vite build
+        run: npm run build

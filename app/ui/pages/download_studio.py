@@ -1,9 +1,7 @@
 import asyncio
-from pathlib import Path
-from nicegui import ui
-from sqlmodel import Session, select
 
-from app.core.database import engine
+from nicegui import ui
+
 from app.core.models import UnifiedTrack
 from app.engines.audio_quality import AudioQualityEngine, QualityProfile
 from app.engines.downloader import TrackDownloader
@@ -22,9 +20,7 @@ def render_download_studio_page():
         # Header
         with ui.row().classes("w-full justify-between items-center mb-6"):
             with ui.column().classes("gap-1"):
-                ui.label("Download Studio & Perfis de Áudio").classes(
-                    "text-3xl font-bold text-white tracking-tight"
-                )
+                ui.label("Download Studio & Perfis de Áudio").classes("text-3xl font-bold text-white tracking-tight")
                 ui.label(
                     "Gerencie a qualidade real dos downloads com perfis automotivos, DJ lossless e auditoria anti-upscaling."
                 ).classes("text-sm text-gray-400")
@@ -53,9 +49,14 @@ def render_download_studio_page():
 
                 def update_profile_info():
                     profile_info_box.clear()
-                    chosen = next((p for p in profiles if p["name"] == selected_profile_name.value), profiles[0])
+                    chosen = next(
+                        (p for p in profiles if p["name"] == selected_profile_name.value),
+                        profiles[0],
+                    )
                     with profile_info_box:
-                        ui.label(f"Formato: {chosen['format'].upper()} • Bitrate: {chosen['bitrate']}").classes("text-xs text-primary font-bold")
+                        ui.label(f"Formato: {chosen['format'].upper()} • Bitrate: {chosen['bitrate']}").classes(
+                            "text-xs text-primary font-bold"
+                        )
                         ui.label(chosen["description"]).classes("text-xs text-gray-300 mt-1")
 
                 selected_profile_name.on("update:model-value", update_profile_info)
@@ -79,7 +80,11 @@ def render_download_studio_page():
                         "Garantia de Qualidade Real: Se o áudio de origem for inferior a 320k, o sistema registrará a qualidade real e nunca afirmará que uma conversão artificial recupera frequências perdidas."
                     ).classes("text-[11px] text-[#FBBF24] leading-tight")
 
-                start_btn = ui.button("Iniciar Download na Fila", icon="download").props("color=primary no-caps").classes("w-full mt-2")
+                start_btn = (
+                    ui.button("Iniciar Download na Fila", icon="download")
+                    .props("color=primary no-caps")
+                    .classes("w-full mt-2")
+                )
 
         # Active Queue Container
         with ui.column().classes(f"w-full {card_cls} gap-3"):
@@ -98,10 +103,14 @@ def render_download_studio_page():
                     return
 
                 with queue_items_col:
-                    with ui.row().classes("w-full items-center justify-between p-3 rounded bg-[#202020] border border-[#2E2E2E]"):
+                    with ui.row().classes(
+                        "w-full items-center justify-between p-3 rounded bg-[#202020] border border-[#2E2E2E]"
+                    ):
                         with ui.column().classes("gap-0"):
                             ui.label(q).classes("text-sm font-bold text-white")
-                            ui.label(f"Perfil solicitado: {selected_profile_name.value}").classes("text-xs text-primary")
+                            ui.label(f"Perfil solicitado: {selected_profile_name.value}").classes(
+                                "text-xs text-primary"
+                            )
 
                         with ui.row().classes("items-center gap-3"):
                             ui.spinner(size="sm", color="primary")

@@ -1,8 +1,6 @@
 from fastapi.testclient import TestClient
-from sqlmodel import Session, select
+
 from main import fastapi_app
-from app.core.database import get_session
-from app.core.models import Playlist, UnifiedTrack
 
 client = TestClient(fastapi_app)
 

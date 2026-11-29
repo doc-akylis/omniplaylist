@@ -1,4 +1,5 @@
 from sqlmodel import Session, SQLModel, create_engine
+
 from app.core.models import UnifiedTrack
 from app.engines.playlist_health import PlaylistHealthEngine
 
@@ -6,10 +7,26 @@ from app.engines.playlist_health import PlaylistHealthEngine
 def test_playlist_health_audit():
     engine = PlaylistHealthEngine()
     tracks = [
-        UnifiedTrack(id=1, title="Track Normal", artist="Artist", album="Album", duration_ms=210000, isrc="US123", cover_url="cover.jpg"),
-        UnifiedTrack(id=2, title="Short Jingle", artist="Artist", duration_ms=15000),  # Suspicious duration (<30s), missing album & cover
+        UnifiedTrack(
+            id=1,
+            title="Track Normal",
+            artist="Artist",
+            album="Album",
+            duration_ms=210000,
+            isrc="US123",
+            cover_url="cover.jpg",
+        ),
+        UnifiedTrack(
+            id=2, title="Short Jingle", artist="Artist", duration_ms=15000
+        ),  # Suspicious duration (<30s), missing album & cover
         UnifiedTrack(id=3, title="Studio Hit", artist="Band A", album="Hit Album", duration_ms=200000),
-        UnifiedTrack(id=4, title="Studio Hit (Live in Rio)", artist="Band A", album="Hit Album", duration_ms=220000),  # Live mixed
+        UnifiedTrack(
+            id=4,
+            title="Studio Hit (Live in Rio)",
+            artist="Band A",
+            album="Hit Album",
+            duration_ms=220000,
+        ),  # Live mixed
         UnifiedTrack(id=5, title="Lost File", artist="Band B", local_path="non_existent_file.mp3"),  # Broken file
     ]
 

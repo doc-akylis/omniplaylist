@@ -5,7 +5,7 @@ from pathlib import Path
 from sqlmodel import Session, create_engine, select
 
 from app.core.database import init_db, migrate_db
-from app.core.models import AudioProvenance, DownloadJob, Playlist, UnifiedTrack
+from app.core.models import Playlist, UnifiedTrack
 
 
 def test_idempotent_migration_on_v20_db_copy(tmp_path: Path):
@@ -19,7 +19,9 @@ def test_idempotent_migration_on_v20_db_copy(tmp_path: Path):
     conn_before = sqlite3.connect(copy_db)
     tracks_before = conn_before.execute("SELECT id, title, artist FROM unifiedtrack ORDER BY id").fetchall()
     playlists_before = conn_before.execute("SELECT id, name FROM playlist ORDER BY id").fetchall()
-    links_before = conn_before.execute("SELECT playlist_id, track_id, position FROM playlisttracklink ORDER BY playlist_id, position").fetchall()
+    links_before = conn_before.execute(
+        "SELECT playlist_id, track_id, position FROM playlisttracklink ORDER BY playlist_id, position"
+    ).fetchall()
     conn_before.close()
 
     test_engine = create_engine(f"sqlite:///{copy_db}", connect_args={"check_same_thread": False})
@@ -36,7 +38,9 @@ def test_idempotent_migration_on_v20_db_copy(tmp_path: Path):
 
         conn_after = sqlite3.connect(copy_db)
         tables = {r[0] for r in conn_after.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        links_after = conn_after.execute("SELECT playlist_id, track_id, position FROM playlisttracklink ORDER BY playlist_id, position").fetchall()
+        links_after = conn_after.execute(
+            "SELECT playlist_id, track_id, position FROM playlisttracklink ORDER BY playlist_id, position"
+        ).fetchall()
         track_cols = {r[1] for r in conn_after.execute("PRAGMA table_info(unifiedtrack)").fetchall()}
         conn_after.close()
 

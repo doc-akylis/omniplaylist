@@ -1,5 +1,6 @@
 import asyncio
 from pathlib import Path
+
 from nicegui import ui
 from sqlmodel import Session, select
 
@@ -122,9 +123,13 @@ def render_export_hub_page():
             ).classes("text-xs text-gray-400")
 
             with ui.row().classes("w-full items-center gap-3"):
-                url_input = ui.input(
-                    placeholder="https://open.spotify.com/playlist/... ou https://www.youtube.com/playlist?list=...",
-                ).props("dark outlined dense").classes("flex-1")
+                url_input = (
+                    ui.input(
+                        placeholder="https://open.spotify.com/playlist/... ou https://www.youtube.com/playlist?list=...",
+                    )
+                    .props("dark outlined dense")
+                    .classes("flex-1")
+                )
 
                 ui.button(
                     "Importar Faixas",
@@ -206,7 +211,6 @@ def run_direct_import(url: str):
                     existing = session.exec(
                         select(UnifiedTrack).where(UnifiedTrack.title == t.title, UnifiedTrack.artist == t.artist)
                     ).first()
-                    track_to_link = existing or t
                     if not existing:
                         session.add(t)
                         session.commit()

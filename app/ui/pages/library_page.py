@@ -1,4 +1,5 @@
 import asyncio
+
 from nicegui import ui
 from sqlmodel import Session, select
 
@@ -110,12 +111,17 @@ def render_library_page():
 
 def show_lyrics_dialog(track: UnifiedTrack):
     """Open an interactive dialog displaying synced or plain lyrics."""
-    with ui.dialog() as dialog, ui.card().classes("bg-[#181818] border border-[#2A2A2A] text-white w-[500px] max-h-[80vh]"):
+    with (
+        ui.dialog() as dialog,
+        ui.card().classes("bg-[#181818] border border-[#2A2A2A] text-white w-[500px] max-h-[80vh]"),
+    ):
         ui.label(f"Letra: {track.title}").classes("text-lg font-bold text-primary")
         ui.label(f"Artista: {track.artist}").classes("text-xs text-gray-400 mb-3")
 
         spinner = ui.spinner(size="md", color="primary")
-        lyrics_container = ui.column().classes("w-full max-h-[50vh] overflow-y-auto whitespace-pre-wrap text-sm text-gray-300")
+        lyrics_container = ui.column().classes(
+            "w-full max-h-[50vh] overflow-y-auto whitespace-pre-wrap text-sm text-gray-300"
+        )
 
         async def load_lyrics():
             if not track.lyrics_synced and not track.lyrics_plain:
@@ -145,6 +151,7 @@ def show_lyrics_dialog(track: UnifiedTrack):
 
 def start_download(track: UnifiedTrack):
     """Enqueue a track for MP3 download."""
+
     async def _download():
         ui.notify(f"Iniciando download de '{track.title}'...", type="info")
         path = await downloader.download_track(track)
@@ -165,12 +172,19 @@ def start_download(track: UnifiedTrack):
 
 def open_deezer_modal():
     """Modal to search and import tracks from Deezer instantly with 1-click."""
-    with ui.dialog() as dialog, ui.card().classes("bg-[#181818] border border-[#2A2A2A] text-white w-[650px]"):
+    with (
+        ui.dialog() as dialog,
+        ui.card().classes("bg-[#181818] border border-[#2A2A2A] text-white w-[650px]"),
+    ):
         ui.label("Buscar e Importar do Deezer").classes("text-xl font-bold text-primary")
-        ui.label("Busca pública rápida com ISRC real e prévia de áudio de 30 segundos.").classes("text-xs text-gray-400 mb-2")
+        ui.label("Busca pública rápida com ISRC real e prévia de áudio de 30 segundos.").classes(
+            "text-xs text-gray-400 mb-2"
+        )
 
         with ui.row().classes("w-full items-center gap-2"):
-            search_input = ui.input(placeholder="Nome da música ou artista...").props("dark outlined dense").classes("flex-1")
+            search_input = (
+                ui.input(placeholder="Nome da música ou artista...").props("dark outlined dense").classes("flex-1")
+            )
             results_column = ui.column().classes("w-full max-h-[50vh] overflow-y-auto mt-2 gap-2")
 
             async def do_search():
@@ -191,7 +205,9 @@ def open_deezer_modal():
 
                 with results_column:
                     for t in tracks:
-                        with ui.row().classes("w-full items-center justify-between p-2 rounded-lg bg-[#222] hover:bg-[#282828]"):
+                        with ui.row().classes(
+                            "w-full items-center justify-between p-2 rounded-lg bg-[#222] hover:bg-[#282828]"
+                        ):
                             with ui.row().classes("items-center gap-3"):
                                 if t.cover_url:
                                     ui.image(t.cover_url).classes("w-8 h-8 rounded")
@@ -225,7 +241,9 @@ def import_to_db(track: UnifiedTrack, dialog):
     """Save Deezer track into SQLite."""
     with Session(engine) as session:
         # Check duplicate
-        exists = session.exec(select(UnifiedTrack).where(UnifiedTrack.title == track.title, UnifiedTrack.artist == track.artist)).first()
+        exists = session.exec(
+            select(UnifiedTrack).where(UnifiedTrack.title == track.title, UnifiedTrack.artist == track.artist)
+        ).first()
         if not exists:
             session.add(track)
             session.commit()

@@ -1,6 +1,8 @@
 from collections.abc import Generator
 from contextlib import contextmanager
+
 from nicegui import ui
+
 from app.ui.player import player
 from app.ui.theme import ACTIVE_SIDEBAR_ITEM, SIDEBAR_ITEM, apply_theme
 
@@ -11,7 +13,7 @@ def main_layout(current_page: str = "dashboard") -> Generator[None, None, None]:
     apply_theme()
 
     def nav_btn(text: str, icon_name: str, target: str, page_key: str):
-        is_act = (current_page == page_key)
+        is_act = current_page == page_key
         cls = ACTIVE_SIDEBAR_ITEM if is_act else SIDEBAR_ITEM
         with ui.link(target=target).classes("w-full no-underline"):
             ui.button(f" {text}", icon=icon_name).classes(cls).props("flat no-caps align=left dense")
@@ -24,7 +26,9 @@ def main_layout(current_page: str = "dashboard") -> Generator[None, None, None]:
         # Upper Layout: Sidebar + Content Area
         with ui.row().classes("w-full flex-1 overflow-hidden m-0 p-0 gap-0"):
             # Sidebar Navigation (Scrollable navigation menu)
-            with ui.column().classes("w-64 h-full bg-[#000000] p-3 flex flex-col justify-between border-r border-[#222222]"):
+            with ui.column().classes(
+                "w-64 h-full bg-[#000000] p-3 flex flex-col justify-between border-r border-[#222222]"
+            ):
                 with ui.column().classes("w-full overflow-y-auto pr-1 gap-1 flex-1"):
                     # Logo & App Title
                     with ui.link(target="/").classes("no-underline"):
@@ -49,7 +53,12 @@ def main_layout(current_page: str = "dashboard") -> Generator[None, None, None]:
                     category_header("Engenharia de Áudio")
                     nav_btn("Download Studio", "cloud_download", "/download-studio", "download_studio")
                     nav_btn("Audio Inspector", "troubleshoot", "/audio-inspector", "audio_inspector")
-                    nav_btn("Playlist Health", "health_and_safety", "/playlist-health", "playlist_health")
+                    nav_btn(
+                        "Playlist Health",
+                        "health_and_safety",
+                        "/playlist-health",
+                        "playlist_health",
+                    )
                     nav_btn("Smart Sync (USB)", "usb", "/smart-sync", "smart_sync")
 
                     # Group 4: FERRAMENTAS & GESTÃO
@@ -61,8 +70,12 @@ def main_layout(current_page: str = "dashboard") -> Generator[None, None, None]:
                     nav_btn("Configurações & Temas", "settings", "/settings", "settings")
 
                 # Sidebar Bottom: Connected Services Status
-                with ui.column().classes("w-full p-2.5 bg-[#121212] rounded-xl border border-[#222222] gap-1 shrink-0 mt-2"):
-                    ui.label("Provedores Ativos").classes("text-[10px] font-semibold text-gray-400 uppercase tracking-wider")
+                with ui.column().classes(
+                    "w-full p-2.5 bg-[#121212] rounded-xl border border-[#222222] gap-1 shrink-0 mt-2"
+                ):
+                    ui.label("Provedores Ativos").classes(
+                        "text-[10px] font-semibold text-gray-400 uppercase tracking-wider"
+                    )
                     with ui.row().classes("items-center justify-between text-xs text-gray-300 w-full"):
                         ui.label("Deezer").classes("flex items-center gap-1")
                         ui.badge("Ativo (Livre)", color="positive").props("outline dense")

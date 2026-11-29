@@ -37,7 +37,14 @@ def test_smart_dj_excluded_artists():
 def test_smart_dj_justifications():
     curator = AICurator()
     catalog = [
-        UnifiedTrack(id=1, title="Midnight City", artist="M83", bpm=105.0, release_year=2011, genres_raw="synthwave"),
+        UnifiedTrack(
+            id=1,
+            title="Midnight City",
+            artist="M83",
+            bpm=105.0,
+            release_year=2011,
+            genres_raw="synthwave",
+        ),
     ]
 
     result = curator.generate_smart_dj_set("synthwave 2010s", catalog)

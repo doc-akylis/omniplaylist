@@ -1,4 +1,5 @@
 from sqlmodel import Session, SQLModel, create_engine
+
 from app.core.models import UnifiedTrack
 from app.engines.metadata_editor import MetadataEditorEngine
 
@@ -22,7 +23,9 @@ def test_metadata_editor_diff_and_apply(tmp_path):
         assert diffs[0].year_new == 2024
 
         # Apply changes
-        backup_id = engine.apply_batch_changes([t1, t2], session, artist="New Artist", year=2024, update_files_on_disk=False)
+        backup_id = engine.apply_batch_changes(
+            [t1, t2], session, artist="New Artist", year=2024, update_files_on_disk=False
+        )
         assert t1.artist == "New Artist"
         assert t1.release_year == 2024
 

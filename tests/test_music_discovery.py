@@ -1,5 +1,6 @@
 from sqlmodel import Session, SQLModel, create_engine
-from app.core.models import UnifiedTrack, UserHistory
+
+from app.core.models import UnifiedTrack
 from app.engines.music_discovery import MusicDiscoveryEngine
 
 

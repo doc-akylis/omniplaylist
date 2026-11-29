@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 from xml.etree import ElementTree as ET
+
 from app.core.models import ExportConfig, ExportFormat, Playlist, UnifiedTrack
 from app.engines.ai_curator import AICurator
 from app.engines.analytics_engine import AnalyticsEngine
@@ -39,25 +40,41 @@ def test_playlist_exporter(tmp_path: Path):
     ]
 
     # Test M3U8
-    m3u8_file = exporter.export(pl, tracks, ExportConfig(playlist_id=1, format=ExportFormat.M3U8, output_directory=str(tmp_path)))
+    m3u8_file = exporter.export(
+        pl,
+        tracks,
+        ExportConfig(playlist_id=1, format=ExportFormat.M3U8, output_directory=str(tmp_path)),
+    )
     assert m3u8_file.exists()
     content = m3u8_file.read_text(encoding="utf-8")
     assert "#EXTM3U" in content
     assert "M83 - Midnight City" in content
 
     # Test CSV
-    csv_file = exporter.export(pl, tracks, ExportConfig(playlist_id=1, format=ExportFormat.CSV, output_directory=str(tmp_path)))
+    csv_file = exporter.export(
+        pl,
+        tracks,
+        ExportConfig(playlist_id=1, format=ExportFormat.CSV, output_directory=str(tmp_path)),
+    )
     assert csv_file.exists()
     assert "Title,Artist" in csv_file.read_text(encoding="utf-8")
 
     # Test JSON
-    json_file = exporter.export(pl, tracks, ExportConfig(playlist_id=1, format=ExportFormat.JSON, output_directory=str(tmp_path)))
+    json_file = exporter.export(
+        pl,
+        tracks,
+        ExportConfig(playlist_id=1, format=ExportFormat.JSON, output_directory=str(tmp_path)),
+    )
     assert json_file.exists()
     data = json.loads(json_file.read_text(encoding="utf-8"))
     assert len(data["tracks"]) == 2
 
     # Test XSPF
-    xspf_file = exporter.export(pl, tracks, ExportConfig(playlist_id=1, format=ExportFormat.XSPF, output_directory=str(tmp_path)))
+    xspf_file = exporter.export(
+        pl,
+        tracks,
+        ExportConfig(playlist_id=1, format=ExportFormat.XSPF, output_directory=str(tmp_path)),
+    )
     assert xspf_file.exists()
     assert "<playlist" in xspf_file.read_text(encoding="utf-8")
 
@@ -116,10 +133,10 @@ def test_audio_analyzer_camelot():
     assert analyzer.normalize_to_camelot("F#m") == "11A"
 
     # Harmonic compatibility checks
-    assert analyzer.are_keys_compatible("8A", "8A") is True   # Same key
-    assert analyzer.are_keys_compatible("8A", "7A") is True   # Adjacent -1
-    assert analyzer.are_keys_compatible("8A", "9A") is True   # Adjacent +1
-    assert analyzer.are_keys_compatible("8A", "8B") is True   # Relative switch
+    assert analyzer.are_keys_compatible("8A", "8A") is True  # Same key
+    assert analyzer.are_keys_compatible("8A", "7A") is True  # Adjacent -1
+    assert analyzer.are_keys_compatible("8A", "9A") is True  # Adjacent +1
+    assert analyzer.are_keys_compatible("8A", "8B") is True  # Relative switch
     assert analyzer.are_keys_compatible("8A", "2A") is False  # Incompatible
 
     # DJ playlist sorting
@@ -141,9 +158,30 @@ def test_ai_curator():
     assert "rock" in parsed["target_genres"]
 
     catalog = [
-        UnifiedTrack(id=1, title="Eye of the Tiger", artist="Survivor", release_year=1982, bpm=109.0, genres_raw="rock"),
-        UnifiedTrack(id=2, title="Runaway", artist="Bon Jovi", release_year=1984, bpm=135.0, genres_raw="rock"),
-        UnifiedTrack(id=3, title="Chill Lofi", artist="Lofi Beat", release_year=2021, bpm=80.0, genres_raw="lo-fi"),
+        UnifiedTrack(
+            id=1,
+            title="Eye of the Tiger",
+            artist="Survivor",
+            release_year=1982,
+            bpm=109.0,
+            genres_raw="rock",
+        ),
+        UnifiedTrack(
+            id=2,
+            title="Runaway",
+            artist="Bon Jovi",
+            release_year=1984,
+            bpm=135.0,
+            genres_raw="rock",
+        ),
+        UnifiedTrack(
+            id=3,
+            title="Chill Lofi",
+            artist="Lofi Beat",
+            release_year=2021,
+            bpm=80.0,
+            genres_raw="lo-fi",
+        ),
     ]
     playlist = curator.build_playlist("rock anos 80 135 bpm", catalog)
     assert len(playlist) > 0
@@ -165,9 +203,33 @@ def test_deduplicator():
 def test_analytics_engine():
     analytics = AnalyticsEngine()
     tracks = [
-        UnifiedTrack(id=1, title="T1", artist="Artist Alpha", release_year=1985, duration_ms=180000, genres_raw="synthwave", bpm=120.0, local_path="a.mp3"),
-        UnifiedTrack(id=2, title="T2", artist="Artist Alpha", release_year=1988, duration_ms=240000, genres_raw="techno", bpm=130.0),
-        UnifiedTrack(id=3, title="T3", artist="Artist Beta", release_year=2022, duration_ms=120000, genres_raw="indie rock"),
+        UnifiedTrack(
+            id=1,
+            title="T1",
+            artist="Artist Alpha",
+            release_year=1985,
+            duration_ms=180000,
+            genres_raw="synthwave",
+            bpm=120.0,
+            local_path="a.mp3",
+        ),
+        UnifiedTrack(
+            id=2,
+            title="T2",
+            artist="Artist Alpha",
+            release_year=1988,
+            duration_ms=240000,
+            genres_raw="techno",
+            bpm=130.0,
+        ),
+        UnifiedTrack(
+            id=3,
+            title="T3",
+            artist="Artist Beta",
+            release_year=2022,
+            duration_ms=120000,
+            genres_raw="indie rock",
+        ),
     ]
     stats = analytics.generate_stats(tracks)
     assert stats["total_tracks"] == 3

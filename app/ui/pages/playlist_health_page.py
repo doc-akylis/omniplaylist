@@ -1,4 +1,5 @@
 import asyncio
+
 from nicegui import ui
 from sqlmodel import Session, select
 
@@ -26,7 +27,9 @@ def render_playlist_health_page():
                     "Identifique faixas com metadados incompletos, capas ausentes, arquivos órfãos e aplique correções em lote."
                 ).classes("text-sm text-gray-400")
 
-            ui.button("Executar Diagnóstico", icon="health_and_safety", on_click=lambda: run_audit()).props("color=primary no-caps")
+            ui.button("Executar Diagnóstico", icon="health_and_safety", on_click=lambda: run_audit()).props(
+                "color=primary no-caps"
+            )
 
         report_area = ui.column().classes("w-full gap-6")
 
@@ -48,14 +51,20 @@ def render_playlist_health_page():
                         ui.circular_progress(
                             value=report.health_score / 100.0,
                             show_value=True,
-                            color="positive" if report.health_score >= 80 else "warning" if report.health_score >= 50 else "negative",
+                            color="positive"
+                            if report.health_score >= 80
+                            else "warning"
+                            if report.health_score >= 50
+                            else "negative",
                             size="64px",
                         )
                         with ui.column().classes("gap-0"):
-                            ui.label(f"Pontuação de Saúde: {report.health_score}%").classes("text-xl font-bold text-white")
-                            ui.label(f"{len(report.issues)} problemas identificados em {report.total_tracks_checked} faixas.").classes(
-                                "text-xs text-gray-400"
+                            ui.label(f"Pontuação de Saúde: {report.health_score}%").classes(
+                                "text-xl font-bold text-white"
                             )
+                            ui.label(
+                                f"{len(report.issues)} problemas identificados em {report.total_tracks_checked} faixas."
+                            ).classes("text-xs text-gray-400")
 
                     # Batch Fix Actions
                     with ui.row().classes("gap-2 flex-wrap"):
@@ -81,12 +90,22 @@ def render_playlist_health_page():
                             ui.label("Parabéns! Sua biblioteca e playlists estão 100% íntegras e completas.")
                     else:
                         for issue in report.issues:
-                            with ui.row().classes("w-full items-center justify-between p-3 rounded bg-[#202020] border border-[#2E2E2E]"):
+                            with ui.row().classes(
+                                "w-full items-center justify-between p-3 rounded bg-[#202020] border border-[#2E2E2E]"
+                            ):
                                 with ui.row().classes("items-center gap-3"):
-                                    badge_color = "negative" if issue.severity == "error" else "warning" if issue.severity == "warning" else "info"
+                                    badge_color = (
+                                        "negative"
+                                        if issue.severity == "error"
+                                        else "warning"
+                                        if issue.severity == "warning"
+                                        else "info"
+                                    )
                                     ui.badge(issue.category.replace("_", " ").upper(), color=badge_color).props("dense")
                                     with ui.column().classes("gap-0"):
-                                        ui.label(f"{issue.track_title} — {issue.track_artist}").classes("text-sm font-semibold text-white")
+                                        ui.label(f"{issue.track_title} — {issue.track_artist}").classes(
+                                            "text-sm font-semibold text-white"
+                                        )
                                         ui.label(issue.description).classes("text-xs text-gray-400")
 
                                 with ui.column().classes("items-end gap-0"):

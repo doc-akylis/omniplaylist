@@ -1,4 +1,5 @@
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, SQLModel, create_engine
+
 from app.core.models import Playlist, PlaylistTrackLink, UnifiedTrack
 
 

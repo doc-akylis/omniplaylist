@@ -16,12 +16,10 @@ def render_stats_page():
         # Header
         with ui.row().classes("w-full justify-between items-center mb-6"):
             with ui.column().classes("gap-1"):
-                ui.label("OmniStats — Análise da Biblioteca").classes(
-                    "text-3xl font-bold text-white tracking-tight"
-                )
-                ui.label("Estatísticas completas, décadas musicais, distribuição de gêneros e métricas de acervo.").classes(
-                    "text-sm text-gray-400"
-                )
+                ui.label("OmniStats — Análise da Biblioteca").classes("text-3xl font-bold text-white tracking-tight")
+                ui.label(
+                    "Estatísticas completas, décadas musicais, distribuição de gêneros e métricas de acervo."
+                ).classes("text-sm text-gray-400")
 
         # Fetch all tracks from SQLite
         with Session(engine) as session:

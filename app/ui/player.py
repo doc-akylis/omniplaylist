@@ -1,6 +1,7 @@
 import asyncio
-from typing import Optional
+
 from nicegui import ui
+
 from app.core.models import UnifiedTrack
 from app.engines.lyrics_engine import LyricsEngine
 
@@ -13,15 +14,15 @@ class OmniPlayer:
     EQ_FREQUENCIES = [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
 
     def __init__(self):
-        self.current_track: Optional[UnifiedTrack] = None
+        self.current_track: UnifiedTrack | None = None
         self.queue: list[UnifiedTrack] = []
         self.queue_index: int = -1
-        self.audio_el: Optional[ui.audio] = None
-        self.cover_img: Optional[ui.image] = None
-        self.title_label: Optional[ui.label] = None
-        self.artist_label: Optional[ui.label] = None
-        self.source_label: Optional[ui.label] = None
-        self.play_btn: Optional[ui.button] = None
+        self.audio_el: ui.audio | None = None
+        self.cover_img: ui.image | None = None
+        self.title_label: ui.label | None = None
+        self.artist_label: ui.label | None = None
+        self.source_label: ui.label | None = None
+        self.play_btn: ui.button | None = None
         self.is_playing: bool = False
         self.is_shuffle: bool = False
         self.repeat_mode: str = "none"  # "none", "one", "all"
@@ -33,9 +34,9 @@ class OmniPlayer:
 
         # Track metadata column (Left)
         with ui.row().classes("items-center gap-3 w-80"):
-            self.cover_img = ui.image(
-                "https://placehold.co/48x48/181818/1DB954?text=%E2%99%AC"
-            ).classes("w-12 h-12 rounded-lg object-cover shadow border border-[#333] cursor-pointer")
+            self.cover_img = ui.image("https://placehold.co/48x48/181818/1DB954?text=%E2%99%AC").classes(
+                "w-12 h-12 rounded-lg object-cover shadow border border-[#333] cursor-pointer"
+            )
             self.cover_img.on("click", self.open_expanded_player)
 
             with ui.column().classes("gap-0 overflow-hidden cursor-pointer"):
@@ -69,8 +70,12 @@ class OmniPlayer:
 
         # Right side: Equalizer button, Expanded view, Volume
         with ui.row().classes("items-center gap-3 w-80 justify-end"):
-            ui.button(icon="tune", on_click=self.open_equalizer_modal).props("flat round dense color=gray size=sm").tooltip("Equalizador 10 Bandas")
-            ui.button(icon="open_in_full", on_click=self.open_expanded_player).props("flat round dense color=gray size=sm").tooltip("Player Expandido")
+            ui.button(icon="tune", on_click=self.open_equalizer_modal).props(
+                "flat round dense color=gray size=sm"
+            ).tooltip("Equalizador 10 Bandas")
+            ui.button(icon="open_in_full", on_click=self.open_expanded_player).props(
+                "flat round dense color=gray size=sm"
+            ).tooltip("Player Expandido")
 
             ui.icon("volume_up", color="gray", size="sm")
             ui.slider(min=0.0, max=1.0, step=0.05, value=0.8, on_change=self.on_volume_change).props(
@@ -125,7 +130,7 @@ class OmniPlayer:
             if (audio) {{ audio.volume = {vol}; }}
         """)
 
-    def play_track(self, track: UnifiedTrack, queue: Optional[list[UnifiedTrack]] = None):
+    def play_track(self, track: UnifiedTrack, queue: list[UnifiedTrack] | None = None):
         """Load and start playing a track from local audio or 30-second preview."""
         self.current_track = track
         if queue:
@@ -145,7 +150,10 @@ class OmniPlayer:
             audio_src = track.preview_url
             source_desc = "Preview 30s"
         else:
-            ui.notify(f"Faixa '{track.title}' não possui arquivo local ou preview disponível", type="warning")
+            ui.notify(
+                f"Faixa '{track.title}' não possui arquivo local ou preview disponível",
+                type="warning",
+            )
             return
 
         if self.title_label:
@@ -176,7 +184,10 @@ class OmniPlayer:
             return
 
         t = self.current_track
-        with ui.dialog() as dialog, ui.card().classes("bg-[#121212] border border-[#2A2A2A] text-white w-[850px] max-h-[90vh] p-6"):
+        with (
+            ui.dialog() as dialog,
+            ui.card().classes("bg-[#121212] border border-[#2A2A2A] text-white w-[850px] max-h-[90vh] p-6"),
+        ):
             with ui.row().classes("w-full justify-between items-center mb-4"):
                 ui.label("Player Expandido").classes("text-xl font-bold text-white")
                 ui.button(icon="close", on_click=dialog.close).props("flat round color=white")
@@ -194,21 +205,31 @@ class OmniPlayer:
 
                     # Technical Badges Card
                     with ui.column().classes("w-full bg-[#181818] p-3 rounded-lg border border-[#282828] gap-1"):
-                        ui.label("ESPECIFICAÇÕES TÉCNICAS").classes("text-[10px] text-gray-400 font-bold tracking-wider")
+                        ui.label("ESPECIFICAÇÕES TÉCNICAS").classes(
+                            "text-[10px] text-gray-400 font-bold tracking-wider"
+                        )
                         with ui.row().classes("w-full justify-between text-xs"):
                             ui.label("BPM / Clave:").classes("text-gray-400")
-                            ui.label(f"{int(t.bpm) if t.bpm else '—'} BPM • {t.key or '—'}").classes("text-white font-semibold")
+                            ui.label(f"{int(t.bpm) if t.bpm else '—'} BPM • {t.key or '—'}").classes(
+                                "text-white font-semibold"
+                            )
                         with ui.row().classes("w-full justify-between text-xs"):
                             ui.label("Codec / Bitrate:").classes("text-gray-400")
-                            ui.label(f"{t.codec or 'MP3'} • {t.bitrate_kbps or 320} kbps").classes("text-white font-semibold")
+                            ui.label(f"{t.codec or 'MP3'} • {t.bitrate_kbps or 320} kbps").classes(
+                                "text-white font-semibold"
+                            )
                         with ui.row().classes("w-full justify-between text-xs"):
                             ui.label("ISRC:").classes("text-gray-400")
                             ui.label(t.isrc or "Não informado").classes("text-white font-mono")
 
                 # Right: Synced Lyrics Container
-                with ui.column().classes("flex-1 h-[420px] bg-[#181818] p-4 rounded-xl border border-[#282828] overflow-y-auto"):
+                with ui.column().classes(
+                    "flex-1 h-[420px] bg-[#181818] p-4 rounded-xl border border-[#282828] overflow-y-auto"
+                ):
                     ui.label("Letra da Música").classes("text-sm font-bold text-primary mb-2")
-                    lyrics_label = ui.label("Carregando letras...").classes("text-sm text-gray-300 whitespace-pre-wrap leading-relaxed")
+                    lyrics_label = ui.label("Carregando letras...").classes(
+                        "text-sm text-gray-300 whitespace-pre-wrap leading-relaxed"
+                    )
 
                     async def load_lyrics():
                         if t.lyrics_synced or t.lyrics_plain:
@@ -223,7 +244,10 @@ class OmniPlayer:
 
     def open_equalizer_modal(self):
         """Open real 10-band DSP equalizer dialog."""
-        with ui.dialog() as dialog, ui.card().classes("bg-[#181818] border border-[#2A2A2A] text-white w-[600px] p-6"):
+        with (
+            ui.dialog() as dialog,
+            ui.card().classes("bg-[#181818] border border-[#2A2A2A] text-white w-[600px] p-6"),
+        ):
             with ui.row().classes("w-full justify-between items-center mb-4"):
                 with ui.row().classes("items-center gap-2"):
                     ui.icon("equalizer", color="primary")
@@ -236,15 +260,20 @@ class OmniPlayer:
             with ui.row().classes("w-full justify-between items-end h-48 px-2"):
                 for idx, freq in enumerate(self.EQ_FREQUENCIES):
                     with ui.column().classes("items-center gap-1"):
-                        slider = ui.slider(
-                            min=-12.0, max=12.0, step=0.5, value=self.eq_gains[idx],
-                            on_change=lambda e, i=idx: self.update_eq_band(i, e.value)
+                        ui.slider(
+                            min=-12.0,
+                            max=12.0,
+                            step=0.5,
+                            value=self.eq_gains[idx],
+                            on_change=lambda e, i=idx: self.update_eq_band(i, e.value),
                         ).props("vertical reverse dark color=primary").classes("h-32")
                         label = f"{freq // 1000}k" if freq >= 1000 else str(freq)
                         ui.label(label).classes("text-[10px] text-gray-400")
 
             with ui.row().classes("w-full justify-between items-center mt-6"):
-                ui.button("Resetar Flat", icon="restart_alt", on_click=lambda: self.reset_eq(dialog)).props("flat color=gray no-caps")
+                ui.button("Resetar Flat", icon="restart_alt", on_click=lambda: self.reset_eq(dialog)).props(
+                    "flat color=gray no-caps"
+                )
                 ui.button("Aplicar", icon="check", on_click=dialog.close).props("color=primary no-caps")
 
         dialog.open()

@@ -42,7 +42,11 @@ def render_metadata_editor_page():
                 bpm_input = ui.number(label="Novo BPM", format="%.1f").props("dark outlined dense")
                 key_input = ui.input(label="Nova Clave (ex: 8A, Am)").props("dark outlined dense")
 
-                apply_btn = ui.button("Aplicar Alterações em Lote", icon="save").props("color=primary no-caps").classes("w-full mt-2")
+                apply_btn = (
+                    ui.button("Aplicar Alterações em Lote", icon="save")
+                    .props("color=primary no-caps")
+                    .classes("w-full mt-2")
+                )
 
             # Tracks Table Selection
             with ui.column().classes(f"flex-1 {card_cls} gap-3"):
@@ -57,14 +61,23 @@ def render_metadata_editor_page():
 
                 with ui.column().classes("w-full max-h-[500px] overflow-y-auto gap-2"):
                     for t in all_tracks:
-                        with ui.row().classes("w-full items-center justify-between p-2 rounded bg-[#202020] border border-[#2E2E2E]"):
+                        with ui.row().classes(
+                            "w-full items-center justify-between p-2 rounded bg-[#202020] border border-[#2E2E2E]"
+                        ):
                             with ui.row().classes("items-center gap-3"):
                                 cb = ui.checkbox(value=False)
-                                cb.on("change", lambda e, tid=t.id: selected_track_ids.add(tid) if e.value else selected_track_ids.discard(tid))
+                                cb.on(
+                                    "change",
+                                    lambda e, tid=t.id: (
+                                        selected_track_ids.add(tid) if e.value else selected_track_ids.discard(tid)
+                                    ),
+                                )
 
                                 with ui.column().classes("gap-0"):
                                     ui.label(f"{t.title}").classes("text-sm font-semibold text-white")
-                                    ui.label(f"{t.artist} • {t.album or '—'} • {t.genres_raw or '—'}").classes("text-xs text-gray-400")
+                                    ui.label(f"{t.artist} • {t.album or '—'} • {t.genres_raw or '—'}").classes(
+                                        "text-xs text-gray-400"
+                                    )
 
                             with ui.row().classes("items-center gap-2"):
                                 if t.release_year:
@@ -78,7 +91,9 @@ def render_metadata_editor_page():
                 return
 
             with Session(engine) as session:
-                target_tracks = [session.get(UnifiedTrack, tid) for tid in selected_track_ids if session.get(UnifiedTrack, tid)]
+                target_tracks = [
+                    session.get(UnifiedTrack, tid) for tid in selected_track_ids if session.get(UnifiedTrack, tid)
+                ]
 
                 # Collect new values (None if empty string)
                 art_val = artist_input.value if artist_input.value else None
@@ -99,7 +114,10 @@ def render_metadata_editor_page():
                     key=key_val,
                 )
 
-            ui.notify(f"Metadados de {len(target_tracks)} faixas atualizados! Snapshot salvo: {backup_id}", type="positive")
+            ui.notify(
+                f"Metadados de {len(target_tracks)} faixas atualizados! Snapshot salvo: {backup_id}",
+                type="positive",
+            )
             ui.navigate.to("/metadata-editor")
 
         apply_btn.on("click", execute_batch_update)

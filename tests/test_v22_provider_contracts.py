@@ -76,8 +76,18 @@ async def test_internet_archive_lossless_and_derivative_contract():
                 json={
                     "metadata": {"album": "Cornell 1977"},
                     "files": [
-                        {"name": "gd77_track01.mp3", "format": "VBR MP3", "source": "derivative", "bitrate": "192"},
-                        {"name": "gd77_track01.flac", "format": "Flac", "source": "original", "size": "45000000"},
+                        {
+                            "name": "gd77_track01.mp3",
+                            "format": "VBR MP3",
+                            "source": "derivative",
+                            "bitrate": "192",
+                        },
+                        {
+                            "name": "gd77_track01.flac",
+                            "format": "Flac",
+                            "source": "original",
+                            "size": "45000000",
+                        },
                     ],
                 },
             )
@@ -287,7 +297,10 @@ async def test_catalog_and_preview_adapters_never_mark_downloadable():
                             "id": "sp1",
                             "name": "Midnight City",
                             "artists": [{"name": "M83"}],
-                            "album": {"name": "Hurry Up, We're Dreaming", "images": [{"url": "https://i.scdn.co/1.jpg"}]},
+                            "album": {
+                                "name": "Hurry Up, We're Dreaming",
+                                "images": [{"url": "https://i.scdn.co/1.jpg"}],
+                            },
                             "external_ids": {"isrc": "FR10S1100123"},
                             "duration_ms": 243000,
                             "preview_url": None,
@@ -352,7 +365,10 @@ async def test_commercial_adapters_require_credentials_or_explicit_approval():
                             "id": "qb-88",
                             "title": "Get Lucky",
                             "performer": {"name": "Daft Punk"},
-                            "album": {"title": "RAM", "image": {"large": "https://static.qobuz.com/cover.jpg"}},
+                            "album": {
+                                "title": "RAM",
+                                "image": {"large": "https://static.qobuz.com/cover.jpg"},
+                            },
                             "isrc": "USQX91300108",
                             "duration": 369,
                             "maximum_bit_depth": 24,

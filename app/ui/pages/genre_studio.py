@@ -7,7 +7,6 @@ from app.engines.ai_curator import AICurator
 from app.engines.audio_analyzer import AudioAnalyzer
 from app.engines.genre_engine import GenreEngine
 from app.ui.layout import main_layout
-from app.ui.player import player
 from app.ui.theme import CARD_STYLE
 
 genre_engine = GenreEngine()
@@ -37,10 +36,14 @@ def render_genre_studio_page():
             ).classes("text-xs text-gray-400")
 
             with ui.row().classes("w-full items-center gap-3"):
-                prompt_input = ui.input(
-                    placeholder="Digite seu pedido em linguagem natural...",
-                    value="indie rock animado para treino",
-                ).props("dark outlined dense").classes("flex-1")
+                prompt_input = (
+                    ui.input(
+                        placeholder="Digite seu pedido em linguagem natural...",
+                        value="indie rock animado para treino",
+                    )
+                    .props("dark outlined dense")
+                    .classes("flex-1")
+                )
 
                 harmonic_toggle = ui.checkbox("Ordenar por Mix Harmônico DJ (Camelot / BPM)", value=True).props(
                     "dark color=primary"
@@ -90,7 +93,11 @@ def render_genre_studio_page():
                 with Session(engine) as session:
                     playlists = session.exec(select(Playlist)).all()
                     playlists_data = [
-                        {"name": pl.name, "source_provider": pl.source_provider, "count": len(pl.tracks)}
+                        {
+                            "name": pl.name,
+                            "source_provider": pl.source_provider,
+                            "count": len(pl.tracks),
+                        }
                         for pl in playlists
                     ]
 
@@ -114,7 +121,10 @@ def generate_ai_playlist(prompt_text: str, harmonic_sort: bool):
     with Session(engine) as session:
         catalog = session.exec(select(UnifiedTrack)).all()
         if not catalog:
-            ui.notify("Sua biblioteca está vazia. Adicione faixas antes de gerar uma playlist.", type="warning")
+            ui.notify(
+                "Sua biblioteca está vazia. Adicione faixas antes de gerar uma playlist.",
+                type="warning",
+            )
             return
 
         selected_tracks = ai_curator.build_playlist(prompt_text, catalog, limit=20)

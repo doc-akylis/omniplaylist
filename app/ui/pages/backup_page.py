@@ -1,4 +1,5 @@
 from pathlib import Path
+
 from nicegui import ui
 from sqlmodel import Session, select
 
@@ -26,7 +27,9 @@ def render_backup_page():
                     "Gere snapshots compactados do banco de dados SQLite com hash SHA256, verifique integridade e restaure com segurança."
                 ).classes("text-sm text-gray-400")
 
-            ui.button("Criar Novo Backup Agora", icon="archive", on_click=lambda: run_create_backup()).props("color=primary no-caps")
+            ui.button("Criar Novo Backup Agora", icon="archive", on_click=lambda: run_create_backup()).props(
+                "color=primary no-caps"
+            )
 
         backups_container = ui.column().classes("w-full gap-4")
 
@@ -40,14 +43,18 @@ def render_backup_page():
                     with ui.column().classes(f"w-full {card_cls} p-8 items-center text-center"):
                         ui.icon("folder_zip", size="3rem", color="gray")
                         ui.label("Nenhum backup registrado").classes("text-lg font-bold text-white mt-2")
-                        ui.label("Clique no botão acima para gerar uma cópia compactada da sua biblioteca.").classes("text-sm text-gray-400")
+                        ui.label("Clique no botão acima para gerar uma cópia compactada da sua biblioteca.").classes(
+                            "text-sm text-gray-400"
+                        )
                     return
 
                 with ui.column().classes(f"w-full {card_cls} gap-3"):
                     ui.label("Histórico de Backups Disponíveis").classes("text-lg font-bold text-white")
 
                     for rec in records:
-                        with ui.row().classes("w-full items-center justify-between p-3 rounded bg-[#202020] border border-[#2E2E2E]"):
+                        with ui.row().classes(
+                            "w-full items-center justify-between p-3 rounded bg-[#202020] border border-[#2E2E2E]"
+                        ):
                             with ui.row().classes("items-center gap-3"):
                                 ui.icon("inventory_2", color="primary")
                                 with ui.column().classes("gap-0"):
@@ -81,7 +88,10 @@ def render_backup_page():
             ui.notify(msg, type="positive" if valid else "negative")
 
         def run_restore(rec: BackupRecord):
-            with ui.dialog() as confirm_dialog, ui.card().classes("bg-[#181818] border border-[#333] text-white p-6"):
+            with (
+                ui.dialog() as confirm_dialog,
+                ui.card().classes("bg-[#181818] border border-[#333] text-white p-6"),
+            ):
                 ui.label("Confirmar Restauração").classes("text-lg font-bold text-negative")
                 ui.label(
                     f"Atenção: A restauração substituirá a base de dados atual pelo backup '{rec.filename}'. "
@@ -90,7 +100,11 @@ def render_backup_page():
 
                 with ui.row().classes("w-full justify-end gap-3"):
                     ui.button("Cancelar", on_click=confirm_dialog.close).props("flat color=white")
-                    ui.button("Sim, Restaurar", color="negative", on_click=lambda: do_restore(rec, confirm_dialog)).props("no-caps")
+                    ui.button(
+                        "Sim, Restaurar",
+                        color="negative",
+                        on_click=lambda: do_restore(rec, confirm_dialog),
+                    ).props("no-caps")
             confirm_dialog.open()
 
         def do_restore(rec: BackupRecord, dialog):

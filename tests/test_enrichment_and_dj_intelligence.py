@@ -65,9 +65,7 @@ async def test_musicbrainz_rate_limiter_and_user_agent():
                         {
                             "front": True,
                             "image": "https://coverartarchive.org/release/mb-rel-456/front.jpg",
-                            "thumbnails": {
-                                "1200": "https://coverartarchive.org/release/mb-rel-456/front-1200.jpg"
-                            },
+                            "thumbnails": {"1200": "https://coverartarchive.org/release/mb-rel-456/front-1200.jpg"},
                         }
                     ]
                 },
@@ -132,7 +130,10 @@ async def test_enrichment_cascade_fallback_and_persistence(isolated_session):
                             "id": 14450001,
                             "title": "Midnight City",
                             "artist": {"name": "M83"},
-                            "album": {"title": "Hurry Up, We're Dreaming", "cover_xl": "https://dz.cdn/xl.jpg"},
+                            "album": {
+                                "title": "Hurry Up, We're Dreaming",
+                                "cover_xl": "https://dz.cdn/xl.jpg",
+                            },
                             "duration": 243,
                             "preview": "https://dz.cdn/prev.mp3",
                         }
@@ -147,7 +148,10 @@ async def test_enrichment_cascade_fallback_and_persistence(isolated_session):
                     "isrc": "FR10S1100123",
                     "title": "Midnight City",
                     "artist": {"name": "M83"},
-                    "album": {"title": "Hurry Up, We're Dreaming", "cover_xl": "https://dz.cdn/xl.jpg"},
+                    "album": {
+                        "title": "Hurry Up, We're Dreaming",
+                        "cover_xl": "https://dz.cdn/xl.jpg",
+                    },
                     "duration": 243,
                     "release_date": "2011-10-18",
                     "preview": "https://dz.cdn/prev.mp3",
@@ -247,10 +251,12 @@ def test_dj_intelligence_camelot_bpm_and_transition_points():
         energy=0.8,
         duration_ms=240000,
         genres_raw="house, tech house",
-        sections_json=json.dumps([
-            {"label": "intro", "start_sec": 0.0, "end_sec": 32.0},
-            {"label": "outro", "start_sec": 191.4, "end_sec": 240.0},
-        ]),
+        sections_json=json.dumps(
+            [
+                {"label": "intro", "start_sec": 0.0, "end_sec": 32.0},
+                {"label": "outro", "start_sec": 191.4, "end_sec": 240.0},
+            ]
+        ),
         beatgrid_json=json.dumps({"downbeats_sec": [0.0, 32.0, 192.0, 224.0]}),
     )
     cand_best = UnifiedTrack(
@@ -262,10 +268,12 @@ def test_dj_intelligence_camelot_bpm_and_transition_points():
         energy=0.82,
         duration_ms=210000,
         genres_raw="tech house",
-        sections_json=json.dumps([
-            {"label": "intro", "start_sec": 1.8, "end_sec": 30.0},
-            {"label": "verse", "start_sec": 30.0, "end_sec": 90.0},
-        ]),
+        sections_json=json.dumps(
+            [
+                {"label": "intro", "start_sec": 1.8, "end_sec": 30.0},
+                {"label": "verse", "start_sec": 30.0, "end_sec": 90.0},
+            ]
+        ),
         beatgrid_json=json.dumps({"downbeats_sec": [2.0, 30.0]}),
     )
     cand_poor = UnifiedTrack(
@@ -287,7 +295,7 @@ def test_dj_intelligence_camelot_bpm_and_transition_points():
     assert recs[0]["transition_points"]["mix_in_sec"] == 2.0
 
 
-def test_api_enrich_and_next_recommendations_endpoints(isolated_session, monkeypatch):
+def test_api_enrich_and_next_recommendations_endpoints(isolated_session, monkeypatch, admin_headers):
     """Verify /api/tracks/{id}/enrich and /api/tracks/{id}/next-recommendations against isolated DB."""
     session, test_engine = isolated_session
     t1 = UnifiedTrack(title="Track One", artist="Artist A", bpm=124.0, camelot_code="8A", energy=0.75)
@@ -319,14 +327,10 @@ def test_api_enrich_and_next_recommendations_endpoints(isolated_session, monkeyp
                 )
             )
         ),
-        deezer=DeezerProvider(
-            transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"data": []}))
-        ),
+        deezer=DeezerProvider(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"data": []}))),
         lyrics=LyricsEngine(
             rate_limiter=AsyncRateLimiter(0.0),
-            transport=httpx.MockTransport(
-                lambda req: httpx.Response(200, json={"plainLyrics": "La la la"})
-            ),
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"plainLyrics": "La la la"})),
         ),
         acoustid=AcoustIDProvider(api_key=""),
         lastfm=LastFMProvider(api_key=""),
@@ -344,7 +348,7 @@ def test_api_enrich_and_next_recommendations_endpoints(isolated_session, monkeyp
     app.dependency_overrides[api_routes.get_session] = override_get_session
     client = TestClient(app)
 
-    enrich_resp = client.post(f"/api/tracks/{t1.id}/enrich")
+    enrich_resp = client.post(f"/api/tracks/{t1.id}/enrich", headers=admin_headers)
     assert enrich_resp.status_code == 200
     enrich_data = enrich_resp.json()
     assert enrich_data["enriched"] is True

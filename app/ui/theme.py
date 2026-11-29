@@ -1,4 +1,3 @@
-from nicegui import ui
 from app.ui.theme_manager import theme_manager
 
 

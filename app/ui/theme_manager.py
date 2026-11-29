@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Any, Optional
+
 from nicegui import ui
 from sqlmodel import Session, select
 

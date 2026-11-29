@@ -2,7 +2,7 @@ from nicegui import ui
 from sqlmodel import Session, select
 
 from app.core.database import engine
-from app.core.models import UserHistory, UserSettings
+from app.core.models import UserHistory
 from app.ui.layout import main_layout
 from app.ui.theme_manager import theme_manager
 
@@ -28,25 +28,39 @@ def render_settings_page():
                 ui.icon("palette", color="primary")
                 ui.label("Temas Globais da Interface").classes("text-lg font-bold text-white")
 
-            ui.label("Clique em um tema para aplicar instantaneamente a toda a aplicação:").classes("text-xs text-gray-400")
+            ui.label("Clique em um tema para aplicar instantaneamente a toda a aplicação:").classes(
+                "text-xs text-gray-400"
+            )
 
             with ui.row().classes("w-full gap-4 flex-wrap"):
                 for t_name, t_def in theme_manager.PRESET_THEMES.items():
-                    is_active = (t_name == theme_manager.current_theme_name)
-                    with ui.column().classes(
-                        f"w-56 p-4 rounded-xl border cursor-pointer transition-all hover:scale-105 "
-                        f"{'border-primary bg-[#252525]' if is_active else 'border-[#333] bg-[#1E1E1E]'}"
-                    ).on("click", lambda _, name=t_name: select_theme(name)):
+                    is_active = t_name == theme_manager.current_theme_name
+                    with (
+                        ui.column()
+                        .classes(
+                            f"w-56 p-4 rounded-xl border cursor-pointer transition-all hover:scale-105 "
+                            f"{'border-primary bg-[#252525]' if is_active else 'border-[#333] bg-[#1E1E1E]'}"
+                        )
+                        .on("click", lambda _, name=t_name: select_theme(name))
+                    ):
                         with ui.row().classes("items-center justify-between w-full mb-2"):
-                            ui.label(t_name).classes(f"text-sm font-bold {'text-primary' if is_active else 'text-white'}")
+                            ui.label(t_name).classes(
+                                f"text-sm font-bold {'text-primary' if is_active else 'text-white'}"
+                            )
                             if is_active:
                                 ui.badge("Ativo", color="primary").props("dense")
 
                         # Palette previews dots
                         with ui.row().classes("gap-2 items-center mb-2"):
-                            ui.html(f'<div style="width:16px;height:16px;border-radius:50%;background:{t_def.primary};"></div>')
-                            ui.html(f'<div style="width:16px;height:16px;border-radius:50%;background:{t_def.secondary};"></div>')
-                            ui.html(f'<div style="width:16px;height:16px;border-radius:50%;background:{t_def.dark};border:1px solid #444;"></div>')
+                            ui.html(
+                                f'<div style="width:16px;height:16px;border-radius:50%;background:{t_def.primary};"></div>'
+                            )
+                            ui.html(
+                                f'<div style="width:16px;height:16px;border-radius:50%;background:{t_def.secondary};"></div>'
+                            )
+                            ui.html(
+                                f'<div style="width:16px;height:16px;border-radius:50%;background:{t_def.dark};border:1px solid #444;"></div>'
+                            )
 
                         ui.label(t_def.description).classes("text-[11px] text-gray-400 leading-tight")
 
@@ -69,11 +83,17 @@ def render_settings_page():
             with ui.column().classes(f"flex-1 {card_cls} gap-3"):
                 ui.label("Densidade Visual").classes("text-sm font-bold text-white")
                 density_select = ui.select(
-                    {"comfortable": "Confortável (Padrão)", "compact": "Compacta (Mais elementos na tela)"},
+                    {
+                        "comfortable": "Confortável (Padrão)",
+                        "compact": "Compacta (Mais elementos na tela)",
+                    },
                     value=theme_manager.density,
                 ).props("dark outlined dense")
 
-                density_select.on("update:model-value", lambda e: update_style(theme_manager.card_rounding, e.value))
+                density_select.on(
+                    "update:model-value",
+                    lambda e: update_style(theme_manager.card_rounding, e.value),
+                )
 
         # Privacy & History Control Card
         with ui.column().classes(f"w-full {card_cls} gap-3"):
@@ -81,7 +101,7 @@ def render_settings_page():
                 ui.icon("security", color="info")
                 ui.label("Privacidade & Histórico de Recomendações").classes("text-lg font-bold text-white")
 
-            history_cb = ui.checkbox(
+            ui.checkbox(
                 "Registrar histórico de reproduções para aprimorar o Music Discovery e Smart DJ",
                 value=True,
             ).props("dark color=primary")

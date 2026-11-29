@@ -244,9 +244,7 @@ class TestMusicalPersistence:
             assert track.musical_analyzed_at != first_ts
 
     @pytest.mark.asyncio
-    async def test_analyze_library_batch(
-        self, am_120bpm_wav: Path, c_major_128bpm_wav: Path
-    ):
+    async def test_analyze_library_batch(self, am_120bpm_wav: Path, c_major_128bpm_wav: Path):
         engine = MusicalAnalysisEngine(max_concurrent=2)
 
         with Session(_test_engine) as session:

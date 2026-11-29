@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -90,7 +90,14 @@ class TestStaticWebAudioAssets:
         assert "createMediaElementSource" in engine_src
         assert "fftSize = 4096" in engine_src
         assert "__omniAudioGraph" in engine_src
-        for freq_range in ["20–60 Hz", "60–250 Hz", "250–500 Hz", "500 Hz–2 kHz", "2–6 kHz", "6–20 kHz"]:
+        for freq_range in [
+            "20–60 Hz",
+            "60–250 Hz",
+            "250–500 Hz",
+            "500 Hz–2 kHz",
+            "2–6 kHz",
+            "6–20 kHz",
+        ]:
             assert freq_range in engine_src
 
     def test_static_js_served_over_http(self):
@@ -144,17 +151,34 @@ class TestDjProfileEndpointAndUI:
                 crest_factor_db=9.2,
                 replay_gain=-4.5,
                 clipping_count=0,
-                analyzed_at=datetime.now(timezone.utc),
+                analyzed_at=datetime.now(UTC),
                 bpm=124.0,
                 bpm_stability=0.96,
                 key="8A",
                 camelot_code="8A",
                 energy=0.82,
                 danceability=0.88,
-                beatgrid_json=json.dumps({"beats_sec": [0.5, 1.0], "downbeats_sec": [0.5], "time_signature": "4/4", "total_beats": 2}),
-                sections_json=json.dumps([{"label": "intro", "start_sec": 0.0, "end_sec": 30.0, "relative_energy": 0.5, "confidence": 0.65}]),
+                beatgrid_json=json.dumps(
+                    {
+                        "beats_sec": [0.5, 1.0],
+                        "downbeats_sec": [0.5],
+                        "time_signature": "4/4",
+                        "total_beats": 2,
+                    }
+                ),
+                sections_json=json.dumps(
+                    [
+                        {
+                            "label": "intro",
+                            "start_sec": 0.0,
+                            "end_sec": 30.0,
+                            "relative_energy": 0.5,
+                            "confidence": 0.65,
+                        }
+                    ]
+                ),
                 musical_analysis_confidence=0.91,
-                musical_analyzed_at=datetime.now(timezone.utc),
+                musical_analyzed_at=datetime.now(UTC),
             )
             session.add(track)
             session.commit()

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 import wave
+from pathlib import Path
 
-from fastapi.testclient import TestClient
 import httpx
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.core.database import get_session
@@ -78,7 +78,15 @@ def isolated_db(tmp_path: Path):
 
 
 class _FakeAdapter(ProviderAdapter):
-    def __init__(self, pid: str, name: str, cat: ProviderCategory, items=None, fail_exc=None, delay: float = 0.0):
+    def __init__(
+        self,
+        pid: str,
+        name: str,
+        cat: ProviderCategory,
+        items=None,
+        fail_exc=None,
+        delay: float = 0.0,
+    ):
         self.provider_id = pid
         self._name = name
         self._cat = cat
@@ -104,7 +112,11 @@ class _FakeAdapter(ProviderAdapter):
         return self._items[:limit]
 
     async def health_check(self):
-        return {"ok": self._fail_exc is None, "status": "active" if not self._fail_exc else "error", "detail": "test"}
+        return {
+            "ok": self._fail_exc is None,
+            "status": "active" if not self._fail_exc else "error",
+            "detail": "test",
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -124,7 +136,9 @@ def test_ssrf_and_path_traversal_blocked(tmp_path: Path):
         with pytest.raises(SecurityValidationError):
             validate_external_url(bad_url, resolve_dns=False)
 
-    assert validate_external_url("https://archive.org/download/item/song.flac", resolve_dns=False).startswith("https://")
+    assert validate_external_url("https://archive.org/download/item/song.flac", resolve_dns=False).startswith(
+        "https://"
+    )
 
     for bad_path in ["../../etc/passwd", "..\\..\\Windows\\system32\\cmd.exe", "."]:
         with pytest.raises(SecurityValidationError):
@@ -142,9 +156,7 @@ async def test_redirect_ssrf_and_html_magic_bytes_rejected(tmp_path: Path):
 
     prov = AuthorizedSourceProvider(transport=httpx.MockTransport(redirect_to_ssrf))
     job = DownloadJob(id=1, provider="test", source_url="https://public.example.org/dl.flac")
-    path, err = await prov.acquire(
-        job, tmp_path, lambda *a: None, asyncio.Event(), asyncio.Event()
-    )
+    path, err = await prov.acquire(job, tmp_path, lambda *a: None, asyncio.Event(), asyncio.Event())
     assert path is None
     assert err is not None and "anti-SSRF" in err
 
@@ -158,9 +170,7 @@ async def test_redirect_ssrf_and_html_magic_bytes_rejected(tmp_path: Path):
 
     prov_html = AuthorizedSourceProvider(transport=httpx.MockTransport(html_payload))
     job2 = DownloadJob(id=2, provider="test", source_url="https://cdn.example.org/fake.mp3")
-    path2, err2 = await prov_html.acquire(
-        job2, tmp_path, lambda *a: None, asyncio.Event(), asyncio.Event()
-    )
+    path2, err2 = await prov_html.acquire(job2, tmp_path, lambda *a: None, asyncio.Event(), asyncio.Event())
     assert path2 is None
     assert err2 is not None and "assinatura binária" in err2
 
@@ -303,7 +313,12 @@ async def test_parallel_search_partial_failure_isolation_and_ttl_cache(isolated_
         declared_codec="wav",
         origin_classification="LOSSLESS_SOURCE",
     )
-    ad_ok = _FakeAdapter("internet_archive", "Internet Archive", ProviderCategory.AUTHORIZED_DOWNLOAD, items=[ok_item])
+    ad_ok = _FakeAdapter(
+        "internet_archive",
+        "Internet Archive",
+        ProviderCategory.AUTHORIZED_DOWNLOAD,
+        items=[ok_item],
+    )
     ad_slow = _FakeAdapter("deezer", "Deezer", ProviderCategory.PREVIEW_STREAMING, delay=1.2)
     ad_boom = _FakeAdapter("discogs", "Discogs", ProviderCategory.DISCOVERY, fail_exc=RuntimeError("500 upstream"))
 
@@ -368,7 +383,12 @@ async def test_e2e_free_authorized_acquisition_into_library_and_quality_engine(i
         license_info="CC BY 4.0",
     )
 
-    ad_free = _FakeAdapter("internet_archive", "Internet Archive", ProviderCategory.AUTHORIZED_DOWNLOAD, items=[free_item])
+    ad_free = _FakeAdapter(
+        "internet_archive",
+        "Internet Archive",
+        ProviderCategory.AUTHORIZED_DOWNLOAD,
+        items=[free_item],
+    )
     reg = MusicSourceRegistry(adapters=[ad_free])
     search_eng = MusicSearchEngine(registry=reg, rate_limiter=AsyncRateLimiter(min_intervals_sec={}))
 
@@ -457,7 +477,12 @@ async def test_commercial_acquisition_blocks_until_explicit_user_approval(isolat
         estimated_cost_label="$2.49",
     )
 
-    ad_comm = _FakeAdapter("qobuz_partner", "Qobuz Partner B2B", ProviderCategory.COMMERCIAL_DELIVERY, items=[comm_item])
+    ad_comm = _FakeAdapter(
+        "qobuz_partner",
+        "Qobuz Partner B2B",
+        ProviderCategory.COMMERCIAL_DELIVERY,
+        items=[comm_item],
+    )
     reg = MusicSourceRegistry(adapters=[ad_comm])
     search_eng = MusicSearchEngine(registry=reg, rate_limiter=AsyncRateLimiter(min_intervals_sec={}))
 
@@ -505,7 +530,7 @@ async def test_commercial_acquisition_blocks_until_explicit_user_approval(isolat
 # ---------------------------------------------------------------------------
 # 5. FastAPI v2.2 Endpoints Integration & Credential Hygiene Tests
 # ---------------------------------------------------------------------------
-def test_v22_api_routes_and_credential_hygiene(isolated_db, tmp_path: Path, monkeypatch):
+def test_v22_api_routes_and_credential_hygiene(isolated_db, tmp_path: Path, monkeypatch, admin_headers):
     def _override_session():
         with Session(isolated_db) as s:
             yield s
@@ -527,6 +552,7 @@ def test_v22_api_routes_and_credential_hygiene(isolated_db, tmp_path: Path, monk
             r_cred = client.post(
                 "/api/sources/credentials",
                 json={"credentials": {"DISCOGS_TOKEN": "top-secret-demo-token"}},
+                headers=admin_headers,
             )
             assert r_cred.status_code == 200
             assert "DISCOGS_TOKEN" in r_cred.json()["updated_keys"]
@@ -538,10 +564,18 @@ def test_v22_api_routes_and_credential_hygiene(isolated_db, tmp_path: Path, monk
             assert discogs_row["auth_configured"] is True
 
             # Toggle source off & on
-            r_tog = client.patch("/api/sources/discogs", json={"enabled": False, "priority": 99})
+            r_tog = client.patch(
+                "/api/sources/discogs",
+                json={"enabled": False, "priority": 99},
+                headers=admin_headers,
+            )
             assert r_tog.status_code == 200
             assert r_tog.json()["enabled"] is False
-            client.patch("/api/sources/discogs", json={"enabled": True, "priority": 50})
+            client.patch(
+                "/api/sources/discogs",
+                json={"enabled": True, "priority": 50},
+                headers=admin_headers,
+            )
 
             # Records endpoint
             r_rec = client.get("/api/acquisition/records")

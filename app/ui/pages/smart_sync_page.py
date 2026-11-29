@@ -1,4 +1,5 @@
 from pathlib import Path
+
 from nicegui import ui
 from sqlmodel import Session, select
 
@@ -38,22 +39,35 @@ def render_smart_sync_page():
                     playlists = session.exec(select(Playlist)).all()
                     pl_options = {0: "Todas as Músicas Salvas", **{p.id: p.name for p in playlists}}
 
-                pl_select = ui.select(pl_options, value=list(pl_options.keys())[0], label="Playlist a Sincronizar").props("dark outlined dense")
+                pl_select = ui.select(
+                    pl_options, value=list(pl_options.keys())[0], label="Playlist a Sincronizar"
+                ).props("dark outlined dense")
 
                 target_dir_input = ui.input(
                     label="Diretório de Destino / Letra do Pen Drive",
                     value="./downloads/usb_device_test",
                 ).props("dark outlined dense")
 
-                profile_select = ui.select(
-                    ["Som Automotivo (FAT32 Naming)", "DJ / Rekordbox", "Biblioteca Portátil", "Pasta Simples"],
+                ui.select(
+                    [
+                        "Som Automotivo (FAT32 Naming)",
+                        "DJ / Rekordbox",
+                        "Biblioteca Portátil",
+                        "Pasta Simples",
+                    ],
                     value="Som Automotivo (FAT32 Naming)",
                     label="Perfil de Sincronização",
                 ).props("dark outlined dense")
 
-                delete_orphans_cb = ui.checkbox("Excluir arquivos do dispositivo que não estão na playlist", value=False).props("dark color=negative")
+                delete_orphans_cb = ui.checkbox(
+                    "Excluir arquivos do dispositivo que não estão na playlist", value=False
+                ).props("dark color=negative")
 
-                plan_btn = ui.button("Gerar Prévia de Sincronização", icon="calculate").props("color=primary no-caps").classes("w-full mt-2")
+                plan_btn = (
+                    ui.button("Gerar Prévia de Sincronização", icon="calculate")
+                    .props("color=primary no-caps")
+                    .classes("w-full mt-2")
+                )
 
             # Preview Summary Card
             preview_card = ui.column().classes(f"flex-1 {card_cls} gap-4")
@@ -89,7 +103,9 @@ def render_smart_sync_page():
 
                         with ui.column().classes("flex-1 p-2 bg-[#202020] rounded border border-[#333]"):
                             ui.label("Novos a Copiar").classes("text-gray-400")
-                            ui.label(f"{plan.new_to_copy_count} faixas ({mb_needed} MB)").classes("text-white font-bold")
+                            ui.label(f"{plan.new_to_copy_count} faixas ({mb_needed} MB)").classes(
+                                "text-white font-bold"
+                            )
 
                         with ui.column().classes("flex-1 p-2 bg-[#202020] rounded border border-[#333]"):
                             ui.label("Já Sincronizados").classes("text-gray-400")
@@ -100,9 +116,13 @@ def render_smart_sync_page():
                             ui.label(f"{mb_available} MB").classes("text-info font-bold")
 
                     if not plan.has_sufficient_space:
-                        ui.label("ALERTA: Espaço insuficiente no dispositivo de destino!").classes("text-xs text-negative font-bold")
+                        ui.label("ALERTA: Espaço insuficiente no dispositivo de destino!").classes(
+                            "text-xs text-negative font-bold"
+                        )
 
-                    ui.label(f"Arquivos extras/órfãos encontrados no dispositivo: {plan.orphan_files_count}").classes("text-xs text-gray-400")
+                    ui.label(f"Arquivos extras/órfãos encontrados no dispositivo: {plan.orphan_files_count}").classes(
+                        "text-xs text-gray-400"
+                    )
 
                     ui.button(
                         f"Executar Sincronização ({plan.new_to_copy_count} arquivos)",

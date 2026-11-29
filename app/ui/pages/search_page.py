@@ -28,9 +28,11 @@ def render_search_page():
 
         # Search Controls Card
         with ui.column().classes(f"w-full {card_cls} mb-6 gap-3"):
-            global_q = ui.input(
-                placeholder="Busca rápida por qualquer termo (título, artista, álbum, ISRC)..."
-            ).props("dark outlined dense clearable").classes("w-full")
+            global_q = (
+                ui.input(placeholder="Busca rápida por qualquer termo (título, artista, álbum, ISRC)...")
+                .props("dark outlined dense clearable")
+                .classes("w-full")
+            )
 
             with ui.row().classes("w-full gap-3 flex-wrap"):
                 artist_in = ui.input(placeholder="Artista").props("dark outlined dense").classes("flex-1")
@@ -39,10 +41,18 @@ def render_search_page():
                 key_in = ui.input(placeholder="Clave (ex: 8A, Am)").props("dark outlined dense").classes("w-36")
 
             with ui.row().classes("w-full gap-3 items-center flex-wrap"):
-                min_bpm_in = ui.number(placeholder="BPM Mínimo", format="%.0f").props("dark outlined dense").classes("w-36")
-                max_bpm_in = ui.number(placeholder="BPM Máximo", format="%.0f").props("dark outlined dense").classes("w-36")
-                min_year_in = ui.number(placeholder="Ano Mínimo", format="%d").props("dark outlined dense").classes("w-36")
-                max_year_in = ui.number(placeholder="Ano Máximo", format="%d").props("dark outlined dense").classes("w-36")
+                min_bpm_in = (
+                    ui.number(placeholder="BPM Mínimo", format="%.0f").props("dark outlined dense").classes("w-36")
+                )
+                max_bpm_in = (
+                    ui.number(placeholder="BPM Máximo", format="%.0f").props("dark outlined dense").classes("w-36")
+                )
+                min_year_in = (
+                    ui.number(placeholder="Ano Mínimo", format="%d").props("dark outlined dense").classes("w-36")
+                )
+                max_year_in = (
+                    ui.number(placeholder="Ano Máximo", format="%d").props("dark outlined dense").classes("w-36")
+                )
                 offline_cb = ui.checkbox("Apenas arquivos offline", value=False).props("dark color=primary")
 
             with ui.row().classes("w-full justify-end mt-2"):
@@ -79,7 +89,9 @@ def render_search_page():
                 ui.label(f"{len(matched)} faixas encontradas").classes("text-sm text-gray-400 font-semibold mb-2")
 
                 if not matched:
-                    ui.label("Nenhuma música correspondeu a todos os filtros selecionados.").classes("text-sm text-gray-400 py-4")
+                    ui.label("Nenhuma música correspondeu a todos os filtros selecionados.").classes(
+                        "text-sm text-gray-400 py-4"
+                    )
                     return
 
                 for t in matched:
@@ -89,7 +101,9 @@ def render_search_page():
                             ui.image(cover).classes("w-10 h-10 rounded-md object-cover")
                             with ui.column().classes("gap-0"):
                                 ui.label(t.title).classes("text-sm font-bold text-white")
-                                ui.label(f"{t.artist} • {t.album or '—'} {f'({t.release_year})' if t.release_year else ''}").classes("text-xs text-gray-400")
+                                ui.label(
+                                    f"{t.artist} • {t.album or '—'} {f'({t.release_year})' if t.release_year else ''}"
+                                ).classes("text-xs text-gray-400")
 
                         with ui.row().classes("items-center gap-2"):
                             if t.bpm:
