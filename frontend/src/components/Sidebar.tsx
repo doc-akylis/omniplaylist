@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Activity,
   ChevronLeft,
@@ -7,12 +7,18 @@ import {
   Disc3,
   DownloadCloud,
   Globe,
+  KeyRound,
   ListMusic,
+  Lock,
+  LogOut,
   PlugZap,
   Radio,
+  ShieldAlert,
   ShieldCheck,
+  Unlock,
 } from 'lucide-react';
-import type { AppView, DeckState } from '../types/music';
+import { apiClient } from '../api/client';
+import type { AppView, DeckState, SecurityStatusResponse } from '../types/music';
 
 interface SidebarProps {
   activeView: AppView;
@@ -22,6 +28,8 @@ interface SidebarProps {
   wsConnected: boolean;
   deckA: DeckState;
   deckB: DeckState;
+  securityStatus?: SecurityStatusResponse | null;
+  onSecurityRefresh?: () => void;
 }
 
 const NAV_ITEMS: Array<{ id: AppView; label: string; sub: string; icon: React.FC<{ className?: string }> }> = [
@@ -43,7 +51,43 @@ export const Sidebar: React.FC<SidebarProps> = ({
   wsConnected,
   deckA,
   deckB,
+  securityStatus,
+  onSecurityRefresh,
 }) => {
+  const [showAuthBox, setShowAuthBox] = useState(false);
+  const [tokenInput, setTokenInput] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!tokenInput.trim()) return;
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await apiClient.createAdminSession(tokenInput.trim());
+      setTokenInput('');
+      setShowAuthBox(false);
+      onSecurityRefresh?.();
+    } catch (err) {
+      setAuthError((err as Error).message.includes('401') ? 'Token inválido' : 'Falha auth');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await apiClient.logoutAdminSession();
+      onSecurityRefresh?.();
+    } catch {
+      // ignore
+    }
+  };
+
+  const isLan = securityStatus?.exposure_mode === 'LAN_EXPOSED';
+  const isAuthed = Boolean(securityStatus?.admin_authenticated);
+
   return (
     <aside
       className={`h-screen sticky top-0 flex flex-col justify-between bg-[#0E1118] border-r border-[#1A202C] transition-all duration-200 shrink-0 ${
@@ -59,7 +103,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </div>
               <div className="truncate">
                 <div className="text-xs font-bold tracking-wide text-white uppercase">OmniPlaylist</div>
-                <div className="text-[10px] font-mono-tech text-cyan-400">STUDIO 2.1</div>
+                <div className="text-[10px] font-mono-tech text-cyan-400">STUDIO 2.2.0</div>
               </div>
             </div>
           )}
@@ -117,6 +161,58 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </span>
             </div>
             <div className="text-slate-300 truncate">{deckB.track?.title || 'Sem faixa'}</div>
+          </div>
+        )}
+
+        {!collapsed && securityStatus && (
+          <div className="bg-[#0B0D12] border border-[#1A202C] rounded p-2 text-[10px] font-mono-tech space-y-1.5">
+            <div className="flex items-center justify-between gap-1">
+              <span
+                className={`inline-flex items-center gap-1 font-semibold ${
+                  isLan ? 'text-amber-300' : 'text-emerald-300'
+                }`}
+                title={`Bind: ${securityStatus.bind_host}`}
+              >
+                {isLan ? <ShieldAlert className="w-3 h-3" /> : <ShieldCheck className="w-3 h-3" />}
+                {isLan ? 'LAN EXPOSED' : 'LOCAL ONLY'}
+              </span>
+              {isAuthed ? (
+                <button
+                  onClick={handleLogout}
+                  className="inline-flex items-center gap-1 text-emerald-400 hover:text-rose-300 transition-colors"
+                  title="Sessão Admin ativa — clique para sair"
+                >
+                  <Unlock className="w-3 h-3" /> ADMIN <LogOut className="w-2.5 h-2.5" />
+                </button>
+              ) : (
+                <button
+                  onClick={() => setShowAuthBox((v) => !v)}
+                  className="inline-flex items-center gap-1 text-amber-300 hover:text-cyan-300 transition-colors"
+                  title="Desbloquear sessão administrativa local"
+                >
+                  <Lock className="w-3 h-3" /> ENTRAR
+                </button>
+              )}
+            </div>
+            {showAuthBox && !isAuthed && (
+              <form onSubmit={handleLogin} className="space-y-1 pt-1 border-t border-[#1A202C]">
+                <input
+                  type="password"
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  placeholder="X-Admin-Token"
+                  className="w-full px-1.5 py-1 rounded bg-[#12161F] border border-[#242C3D] text-[10px] text-white"
+                />
+                {authError && <div className="text-[9px] text-rose-400">{authError}</div>}
+                <button
+                  type="submit"
+                  disabled={authBusy}
+                  className="w-full py-1 rounded bg-cyan-500/20 border border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/30 inline-flex items-center justify-center gap-1"
+                >
+                  <KeyRound className="w-2.5 h-2.5" /> {authBusy ? '...' : 'Autenticar'}
+                </button>
+              </form>
+            )}
           </div>
         )}
 

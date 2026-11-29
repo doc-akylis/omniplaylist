@@ -542,7 +542,34 @@ export interface MusicSourceInfo {
   enabled: boolean;
   priority: number;
   last_health_status?: string | null;
-  last_health_checked_at?: string | null;
+  last_health_check_at?: string | null;
+}
+
+export interface SecurityStatusResponse {
+  version: string;
+  app_env: string;
+  debug: boolean;
+  bind_host: string;
+  allow_lan: boolean;
+  exposure_mode: 'LOCAL_ONLY' | 'LAN_EXPOSED' | string;
+  admin_authenticated: boolean;
+  admin_token_configured_via: 'env' | 'local_file' | string;
+  admin_token_file: string;
+  allowed_media_dirs: string[];
+  schema_version: number;
+  recovery_command: string;
+}
+
+export interface BackupRecordItem {
+  id: number;
+  filename: string;
+  file_path: string;
+  file_size_bytes: number;
+  track_count: number;
+  playlist_count: number;
+  checksum_sha256: string;
+  status: string;
+  created_at: string;
 }
 
 export interface ProviderSearchStatus {

@@ -50,26 +50,35 @@ export const SpectrumInspectorView: React.FC<SpectrumInspectorViewProps> = ({
   const peakHoldRef = useRef<Float32Array | null>(null);
   const waterfallBufferRef = useRef<ImageData | null>(null);
   const crosshairRef = useRef(crosshair);
-  crosshairRef.current = crosshair;
+
+  useEffect(() => {
+    crosshairRef.current = crosshair;
+  }, [crosshair]);
+
+  const effectiveSelectedTrackId =
+    selectedTrackId ?? deckA.track?.id ?? deckB.track?.id ?? tracks[0]?.id ?? null;
 
   const selectedTrack =
-    tracks.find((t) => t.id === selectedTrackId) || deckA.track || deckB.track || tracks[0] || null;
+    tracks.find((t) => t.id === effectiveSelectedTrackId) ||
+    deckA.track ||
+    deckB.track ||
+    tracks[0] ||
+    null;
 
   useEffect(() => {
-    if (!selectedTrackId && (deckA.track?.id || deckB.track?.id || tracks[0]?.id)) {
-      setSelectedTrackId(deckA.track?.id || deckB.track?.id || tracks[0]?.id || null);
-    }
-  }, [deckA.track?.id, deckB.track?.id, tracks, selectedTrackId]);
-
-  useEffect(() => {
-    if (!selectedTrack?.id) {
-      setQualityReport(null);
-      return;
-    }
-    apiClient
+    if (!selectedTrack?.id) return;
+    let cancelled = false;
+    void apiClient
       .getTrackQuality(selectedTrack.id)
-      .then(setQualityReport)
-      .catch(() => setQualityReport(null));
+      .then((rep) => {
+        if (!cancelled) setQualityReport(rep);
+      })
+      .catch(() => {
+        if (!cancelled) setQualityReport(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedTrack?.id, selectedTrack?.quality_analyzed_at]);
 
   const resetPeakHold = () => {

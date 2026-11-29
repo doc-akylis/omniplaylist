@@ -38,7 +38,24 @@ export const QualityDashboardView: React.FC<QualityDashboardViewProps> = ({
   };
 
   useEffect(() => {
-    void loadDashboard();
+    let cancelled = false;
+    void apiClient
+      .getQualityDashboard()
+      .then((res) => {
+        if (!cancelled) {
+          setData(res);
+          setErrorMsg(null);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) setErrorMsg((err as Error).message);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const runBatchQuality = async () => {

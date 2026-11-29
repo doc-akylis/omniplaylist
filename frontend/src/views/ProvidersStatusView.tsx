@@ -21,20 +21,40 @@ export const ProvidersStatusView: React.FC<ProvidersStatusViewProps> = ({ tracks
     tags: string[];
   } | null>(null);
 
+  const firstTrackId = tracks[0]?.id;
+
   const loadHealth = async () => {
-    const res = await apiClient.getProvidersHealth();
-    setHealth(res);
+    try {
+      const res = await apiClient.getProvidersHealth();
+      setHealth(res);
+    } catch {
+      // ignore offline
+    }
   };
 
   useEffect(() => {
-    void loadHealth();
-    if (tracks[0]?.id) {
-      apiClient
-        .getDiscovery(tracks[0].id)
-        .then((d) => setDiscovery({ lastfm_similar: d.lastfm_similar, tags: d.tags }))
-        .catch(() => setDiscovery(null));
+    let cancelled = false;
+    void apiClient
+      .getProvidersHealth()
+      .then((res) => {
+        if (!cancelled) setHealth(res);
+      })
+      .catch(() => {});
+
+    if (firstTrackId) {
+      void apiClient
+        .getDiscovery(firstTrackId)
+        .then((d) => {
+          if (!cancelled) setDiscovery({ lastfm_similar: d.lastfm_similar, tags: d.tags });
+        })
+        .catch(() => {
+          if (!cancelled) setDiscovery(null);
+        });
     }
-  }, [tracks[0]?.id]);
+    return () => {
+      cancelled = true;
+    };
+  }, [firstTrackId]);
 
   const handleSaveKeys = async (e: React.FormEvent) => {
     e.preventDefault();

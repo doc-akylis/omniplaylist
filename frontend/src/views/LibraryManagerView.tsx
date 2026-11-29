@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   CopyCheck,
   Database,
@@ -32,23 +32,88 @@ export const LibraryManagerView: React.FC<LibraryManagerViewProps> = ({
   onClearQualityFilter,
   onRefreshTracks,
 }) => {
-  const [selected, setSelected] = useState<UnifiedTrack | null>(tracks[0] || null);
+  const [selectedId, setSelectedId] = useState<number | null>(tracks[0]?.id ?? null);
   const [compareTrackId, setCompareTrackId] = useState<string>('');
   const [abCompare, setAbCompare] = useState<AbComparisonResponse | null>(null);
-  const [form, setForm] = useState({
-    title: '',
-    artist: '',
-    album: '',
-    genres_raw: '',
-    release_year: '',
-    isrc: '',
-    bpm: '',
-    key: '',
+  const [formState, setFormState] = useState<{
+    trackId: number | null;
+    values: {
+      title: string;
+      artist: string;
+      album: string;
+      genres_raw: string;
+      release_year: string;
+      isrc: string;
+      bpm: string;
+      key: string;
+    };
+  }>({
+    trackId: null,
+    values: {
+      title: '',
+      artist: '',
+      album: '',
+      genres_raw: '',
+      release_year: '',
+      isrc: '',
+      bpm: '',
+      key: '',
+    },
   });
   const [duplicates, setDuplicates] = useState<DuplicateGroup[]>([]);
   const [showDuplicates, setShowDuplicates] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+
+  const selected = useMemo(
+    () => tracks.find((t) => t.id === selectedId) || tracks[0] || null,
+    [tracks, selectedId],
+  );
+
+  const form = useMemo(() => {
+    if (!selected) return formState.values;
+    if (formState.trackId === selected.id) return formState.values;
+    return {
+      title: selected.title || '',
+      artist: selected.artist || '',
+      album: selected.album || '',
+      genres_raw: selected.genres_raw || '',
+      release_year: selected.release_year ? String(selected.release_year) : '',
+      isrc: selected.isrc || '',
+      bpm: selected.bpm ? String(selected.bpm) : '',
+      key: selected.key || selected.camelot_code || '',
+    };
+  }, [selected, formState]);
+
+  const setForm = (
+    updater:
+      | typeof formState.values
+      | ((prev: typeof formState.values) => typeof formState.values),
+  ) => {
+    const tid = selected?.id ?? null;
+    setFormState((prev) => {
+      const base = prev.trackId === tid ? prev.values : form;
+      const next = typeof updater === 'function' ? updater(base) : updater;
+      return { trackId: tid, values: next };
+    });
+  };
+
+  const handleSelectTrack = (t: UnifiedTrack) => {
+    setSelectedId(t.id);
+    setFormState({
+      trackId: t.id,
+      values: {
+        title: t.title || '',
+        artist: t.artist || '',
+        album: t.album || '',
+        genres_raw: t.genres_raw || '',
+        release_year: t.release_year ? String(t.release_year) : '',
+        isrc: t.isrc || '',
+        bpm: t.bpm ? String(t.bpm) : '',
+        key: t.key || t.camelot_code || '',
+      },
+    });
+  };
 
   const displayedTracks = useMemo(() => {
     if (!qualityFilter || qualityFilter === 'ALL') return tracks;
@@ -67,29 +132,6 @@ export const LibraryManagerView: React.FC<LibraryManagerViewProps> = ({
       return true;
     });
   }, [tracks, qualityFilter]);
-
-  useEffect(() => {
-    if (!selected && tracks.length > 0) {
-      setSelected(tracks[0]);
-    } else if (selected) {
-      const updated = tracks.find((t) => t.id === selected.id);
-      if (updated) setSelected(updated);
-    }
-  }, [tracks, selected?.id]);
-
-  useEffect(() => {
-    if (!selected) return;
-    setForm({
-      title: selected.title || '',
-      artist: selected.artist || '',
-      album: selected.album || '',
-      genres_raw: selected.genres_raw || '',
-      release_year: selected.release_year ? String(selected.release_year) : '',
-      isrc: selected.isrc || '',
-      bpm: selected.bpm ? String(selected.bpm) : '',
-      key: selected.key || selected.camelot_code || '',
-    });
-  }, [selected]);
 
   const handleSaveMetadata = async () => {
     if (!selected) return;
@@ -332,7 +374,7 @@ export const LibraryManagerView: React.FC<LibraryManagerViewProps> = ({
                 return (
                   <tr
                     key={t.id}
-                    onClick={() => setSelected(t)}
+                    onClick={() => handleSelectTrack(t)}
                     className={`cursor-pointer transition-colors ${
                       isSel ? 'bg-cyan-500/12' : 'hover:bg-[#171D29]'
                     }`}

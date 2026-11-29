@@ -1,8 +1,15 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiClient } from './api/client';
 import { djAudioEngine } from './audio/djAudioEngine';
 import { Sidebar } from './components/Sidebar';
-import type { AppView, DeckId, DeckState, OmniSearchResult, UnifiedTrack } from './types/music';
+import type {
+  AppView,
+  DeckId,
+  DeckState,
+  OmniSearchResult,
+  SecurityStatusResponse,
+  UnifiedTrack,
+} from './types/music';
 import { buildHotCuesFromSections } from './utils/camelot';
 import { DjModeProView } from './views/DjModeProView';
 import { DownloadStudioView } from './views/DownloadStudioView';
@@ -64,6 +71,8 @@ export function App() {
   const [crossfader, setCrossfader] = useState(0);
   const [deckA, setDeckA] = useState<DeckState>(() => makeInitialDeck('A'));
   const [deckB, setDeckB] = useState<DeckState>(() => makeInitialDeck('B'));
+  const [securityStatus, setSecurityStatus] = useState<SecurityStatusResponse | null>(null);
+  const decodeAbortRef = useRef<Record<DeckId, AbortController | null>>({ A: null, B: null });
 
   const refreshTracks = useCallback(async () => {
     try {
@@ -74,9 +83,33 @@ export function App() {
     }
   }, []);
 
+  const refreshSecurityStatus = useCallback(async () => {
+    try {
+      const sec = await apiClient.getSecurityStatus();
+      setSecurityStatus(sec);
+    } catch {
+      // ignore if offline
+    }
+  }, []);
+
   useEffect(() => {
-    void refreshTracks();
-  }, [refreshTracks]);
+    let cancelled = false;
+    void apiClient
+      .getTracks(500)
+      .then((list) => {
+        if (!cancelled) setTracks(list);
+      })
+      .catch(() => {});
+    void apiClient
+      .getSecurityStatus()
+      .then((sec) => {
+        if (!cancelled) setSecurityStatus(sec);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Live WebSocket Telemetry for background batch jobs
   useEffect(() => {
@@ -186,8 +219,12 @@ export function App() {
       }
     }
 
-    const wf = await djAudioEngine.decodeRgbWaveform(audioUrl);
-    if (wf) {
+    decodeAbortRef.current[deck]?.abort();
+    const controller = new AbortController();
+    decodeAbortRef.current[deck] = controller;
+
+    const wf = await djAudioEngine.decodeRgbWaveform(audioUrl, 480, controller.signal);
+    if (wf && !controller.signal.aborted) {
       updateDeck(deck, (prev) => (prev.track?.id === track.id ? { ...prev, waveform: wf } : prev));
     }
   };
@@ -304,6 +341,8 @@ export function App() {
         wsConnected={wsConnected}
         deckA={deckA}
         deckB={deckB}
+        securityStatus={securityStatus}
+        onSecurityRefresh={refreshSecurityStatus}
       />
 
       <main className="flex-1 min-w-0 p-3 md:p-4 overflow-y-auto">

@@ -120,19 +120,20 @@ export const DjModeProView: React.FC<DjModeProViewProps> = ({
   const [browserSearch, setBrowserSearch] = useState('');
   const [sortBy, setSortBy] = useState<'title' | 'bpm' | 'camelot' | 'energy'>('bpm');
   const [sortAsc, setSortAsc] = useState(true);
-  const [recommendations, setRecommendations] = useState<DJRecommendation[]>([]);
   const [activeRecDeck, setActiveRecDeck] = useState<DeckId>('A');
-  const [transitionAnalysis, setTransitionAnalysis] = useState<TransitionAnalysisResponse | null>(null);
+  const [rawTransitionAnalysis, setTransitionAnalysis] = useState<TransitionAnalysisResponse | null>(null);
+  const [rawRecommendations, setRecommendations] = useState<DJRecommendation[]>([]);
   const [dismissedEqIds, setDismissedEqIds] = useState<Set<string>>(new Set());
   const [abCompare, setAbCompare] = useState<AbComparisonResponse | null>(null);
 
   const activeTrackForRecs = activeRecDeck === 'A' ? deckA.track || deckB.track : deckB.track || deckA.track;
   const sourceTracks = playlistFilterTracks && playlistFilterTracks.length > 0 ? playlistFilterTracks : tracks;
+  const transitionAnalysis = deckA.track?.id && deckB.track?.id ? rawTransitionAnalysis : null;
+  const recommendations = activeTrackForRecs?.id ? rawRecommendations : [];
 
   useEffect(() => {
     let cancelled = false;
     if (!deckA.track?.id || !deckB.track?.id) {
-      setTransitionAnalysis(null);
       return;
     }
     apiClient
@@ -154,7 +155,6 @@ export const DjModeProView: React.FC<DjModeProViewProps> = ({
   useEffect(() => {
     let cancelled = false;
     if (!activeTrackForRecs?.id) {
-      setRecommendations([]);
       return;
     }
     apiClient

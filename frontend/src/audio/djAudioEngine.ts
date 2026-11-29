@@ -22,11 +22,17 @@ interface DeckGraph {
 class DualDeckAudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private masterLimiter: DynamicsCompressorNode | null = null;
   private masterAnalyser: AnalyserNode | null = null;
   private masterSplitter: ChannelSplitterNode | null = null;
   private masterAnalyserL: AnalyserNode | null = null;
   private masterAnalyserR: AnalyserNode | null = null;
+  private masterFreqDb: Float32Array<ArrayBuffer> | null = null;
+  private masterFreqBytes: Uint8Array<ArrayBuffer> | null = null;
+  private masterBufL: Float32Array<ArrayBuffer> | null = null;
+  private masterBufR: Float32Array<ArrayBuffer> | null = null;
   private decks: Record<DeckId, DeckGraph | null> = { A: null, B: null };
+  private deckErrors: Record<DeckId, string | null> = { A: null, B: null };
   private crossfaderPos = 0; // -1 (A) to +1 (B)
   private essentiaPromise: Promise<unknown> | null = null;
 
@@ -36,6 +42,14 @@ class DualDeckAudioEngine {
       this.ctx = new AudioCtx();
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = 0.95;
+
+      // Safety master brickwall limiter to prevent DAC clipping when mixing two hot tracks
+      this.masterLimiter = this.ctx.createDynamicsCompressor();
+      this.masterLimiter.threshold.value = -1.0;
+      this.masterLimiter.knee.value = 2.0;
+      this.masterLimiter.ratio.value = 20.0;
+      this.masterLimiter.attack.value = 0.002;
+      this.masterLimiter.release.value = 0.08;
 
       this.masterAnalyser = this.ctx.createAnalyser();
       this.masterAnalyser.fftSize = 8192;
@@ -49,16 +63,53 @@ class DualDeckAudioEngine {
       this.masterAnalyserR = this.ctx.createAnalyser();
       this.masterAnalyserR.fftSize = 1024;
 
-      this.masterGain.connect(this.masterAnalyser);
+      const bins = this.masterAnalyser.frequencyBinCount;
+      this.masterFreqDb = new Float32Array(new ArrayBuffer(bins * 4));
+      this.masterFreqBytes = new Uint8Array(new ArrayBuffer(bins));
+      this.masterBufL = new Float32Array(new ArrayBuffer(this.masterAnalyserL.fftSize * 4));
+      this.masterBufR = new Float32Array(new ArrayBuffer(this.masterAnalyserR.fftSize * 4));
+
+      this.masterGain.connect(this.masterLimiter);
+      this.masterLimiter.connect(this.masterAnalyser);
       this.masterAnalyser.connect(this.masterSplitter);
       this.masterSplitter.connect(this.masterAnalyserL, 0);
       this.masterSplitter.connect(this.masterAnalyserR, 1);
       this.masterAnalyser.connect(this.ctx.destination);
+
+      this.ctx.addEventListener('statechange', () => {
+        if (this.ctx?.state === 'interrupted' as AudioContextState) {
+          void this.ctx.resume().catch(() => {});
+        }
+      });
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
     }
     return this.ctx;
+  }
+
+  public async resumeContext(): Promise<AudioContextState> {
+    const ctx = this.ensureContext();
+    if (ctx.state !== 'running') {
+      await ctx.resume();
+    }
+    return ctx.state;
+  }
+
+  public getHealth(): {
+    contextState: string;
+    sampleRate: number | null;
+    baseLatency: number | null;
+    limiterActive: boolean;
+    deckErrors: Record<DeckId, string | null>;
+  } {
+    return {
+      contextState: this.ctx?.state ?? 'uninitialized',
+      sampleRate: this.ctx?.sampleRate ?? null,
+      baseLatency: this.ctx && 'baseLatency' in this.ctx ? this.ctx.baseLatency : null,
+      limiterActive: Boolean(this.masterLimiter),
+      deckErrors: { ...this.deckErrors },
+    };
   }
 
   private ensureDeck(deck: DeckId): DeckGraph {
@@ -69,6 +120,10 @@ class DualDeckAudioEngine {
     const audio = new Audio();
     audio.crossOrigin = 'anonymous';
     audio.preload = 'auto';
+    audio.onerror = () => {
+      const code = audio.error?.code;
+      this.deckErrors[deck] = code ? `Audio media error code ${code}` : 'Audio media playback error';
+    };
 
     const source = ctx.createMediaElementSource(audio);
     const trimGain = ctx.createGain();
@@ -150,6 +205,9 @@ class DualDeckAudioEngine {
 
   public loadUrl(deck: DeckId, url: string): HTMLAudioElement {
     const graph = this.ensureDeck(deck);
+    this.deckErrors[deck] = null;
+    graph.peakHoldL = 0;
+    graph.peakHoldR = 0;
     graph.audio.pause();
     graph.audio.src = url;
     graph.audio.load();
@@ -317,18 +375,26 @@ class DualDeckAudioEngine {
     correlation: number;
     stereoWidth: number;
   } | null {
-    if (!this.masterAnalyser || !this.masterAnalyserL || !this.masterAnalyserR || !this.ctx) {
+    if (
+      !this.masterAnalyser ||
+      !this.masterAnalyserL ||
+      !this.masterAnalyserR ||
+      !this.ctx ||
+      !this.masterFreqDb ||
+      !this.masterFreqBytes ||
+      !this.masterBufL ||
+      !this.masterBufR
+    ) {
       return null;
     }
-    const bins = this.masterAnalyser.frequencyBinCount;
-    const freqDb = new Float32Array(bins);
-    const freqBytes = new Uint8Array(bins);
+    const freqDb = this.masterFreqDb;
+    const freqBytes = this.masterFreqBytes;
     this.masterAnalyser.getFloatFrequencyData(freqDb);
     this.masterAnalyser.getByteFrequencyData(freqBytes);
 
     const len = this.masterAnalyserL.fftSize;
-    const bufL = new Float32Array(len);
-    const bufR = new Float32Array(len);
+    const bufL = this.masterBufL;
+    const bufR = this.masterBufR;
     this.masterAnalyserL.getFloatTimeDomainData(bufL);
     this.masterAnalyserR.getFloatTimeDomainData(bufR);
 
@@ -387,13 +453,19 @@ class DualDeckAudioEngine {
     return this.essentiaPromise;
   }
 
-  public async decodeRgbWaveform(url: string, buckets = 480): Promise<RgbWaveformPeaks | null> {
+  public async decodeRgbWaveform(
+    url: string,
+    buckets = 480,
+    signal?: AbortSignal,
+  ): Promise<RgbWaveformPeaks | null> {
     try {
       const ctx = this.ensureContext();
-      const resp = await fetch(url);
-      if (!resp.ok) return null;
+      const resp = await fetch(url, { signal, credentials: 'same-origin' });
+      if (!resp.ok || signal?.aborted) return null;
       const buf = await resp.arrayBuffer();
+      if (signal?.aborted) return null;
       const audioBuf = await ctx.decodeAudioData(buf);
+      if (signal?.aborted) return null;
       const data = audioBuf.getChannelData(0);
       const sr = audioBuf.sampleRate;
 
@@ -434,7 +506,6 @@ class DualDeckAudioEngine {
       }
 
       let engineLabel = 'Web Audio IIR';
-      let spectralCentroidHz: number | undefined;
       const essentia = await this.tryInitEssentia();
       if (essentia && typeof (essentia as Record<string, unknown>).Centroid === 'function') {
         engineLabel = 'Essentia.js WASM + Web Audio';
@@ -445,7 +516,6 @@ class DualDeckAudioEngine {
         mid,
         high,
         duration: audioBuf.duration,
-        spectralCentroidHz,
         engineLabel,
       };
     } catch {

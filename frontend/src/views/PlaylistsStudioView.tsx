@@ -60,14 +60,40 @@ export const PlaylistsStudioView: React.FC<PlaylistsStudioViewProps> = ({
   };
 
   useEffect(() => {
-    void loadPlaylists();
+    let cancelled = false;
+    void apiClient
+      .getPlaylists()
+      .then(async (list) => {
+        if (cancelled) return;
+        setPlaylists(list);
+        const firstId = list[0]?.id ?? null;
+        setSelectedId((prev) => prev ?? firstId);
+        if (firstId) {
+          const det = await apiClient.getPlaylistDetails(firstId, 'ALL');
+          if (!cancelled) setDetails(det);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
-    if (selectedId) {
-      void apiClient.getPlaylistDetails(selectedId, statusFilter).then(setDetails);
-      setSeqPreview(null);
-    }
+    if (!selectedId) return;
+    let cancelled = false;
+    void apiClient
+      .getPlaylistDetails(selectedId, statusFilter)
+      .then((det) => {
+        if (!cancelled) {
+          setDetails(det);
+          setSeqPreview(null);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [selectedId, statusFilter]);
 
   const handleCreate = async (e: React.FormEvent) => {

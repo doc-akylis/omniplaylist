@@ -2,6 +2,7 @@ import type {
   AbComparisonResponse,
   AcquisitionRecordItem,
   AudioProfile,
+  BackupRecordItem,
   CandidateSourcePayload,
   DiscoverySearchResponse,
   DJRecommendation,
@@ -14,16 +15,52 @@ import type {
   ProvidersHealthResponse,
   QualityDashboardData,
   QualityReport,
+  SecurityStatusResponse,
   SequencerPreviewResponse,
   TransitionAnalysisResponse,
   UnifiedTrack,
   UpgradeCheckResult,
 } from '../types/music';
 
+function readCookie(name: string): string | null {
+  if (typeof document === 'undefined') return null;
+  const parts = document.cookie ? document.cookie.split('; ') : [];
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx > 0 && part.slice(0, idx) === name) {
+      return decodeURIComponent(part.slice(idx + 1));
+    }
+  }
+  return null;
+}
+
+let inMemoryAdminToken: string | null = null;
+
+export function setInMemoryAdminToken(token: string | null): void {
+  inMemoryAdminToken = token && token.trim() ? token.trim() : null;
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method || 'GET').toUpperCase();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string>) || {}),
+  };
+
+  if (inMemoryAdminToken && !headers['X-Admin-Token']) {
+    headers['X-Admin-Token'] = inMemoryAdminToken;
+  }
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+    const csrf = readCookie('omni_csrf_token');
+    if (csrf && !headers['X-CSRF-Token']) {
+      headers['X-CSRF-Token'] = csrf;
+    }
+  }
+
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    credentials: 'same-origin',
     ...init,
+    headers,
   });
   if (!res.ok) {
     const msg = await res.text().catch(() => res.statusText);
@@ -374,14 +411,52 @@ export const apiClient = {
       body: JSON.stringify(payload),
     }),
 
-  approveAcquisitionJob: (jobId: number) =>
+  approveAcquisitionJob: (jobId: number, expectedFingerprint?: string) =>
     requestJson<{ approved: boolean; job: DownloadJob }>(
       `/api/acquisition/jobs/${jobId}/approve`,
-      { method: 'POST' },
+      {
+        method: 'POST',
+        body: expectedFingerprint
+          ? JSON.stringify({ expected_fingerprint: expectedFingerprint })
+          : undefined,
+      },
     ),
 
   getAcquisitionRecords: (limit = 30) =>
     requestJson<{ total: number; records: AcquisitionRecordItem[] }>(
       `/api/acquisition/records?limit=${limit}`,
+    ),
+
+  // ============ Security, Session Auth & Backups (v2.2 Hardening) ============
+  getSecurityStatus: () => requestJson<SecurityStatusResponse>('/api/system/security'),
+
+  createAdminSession: (token: string) =>
+    requestJson<{ authenticated: boolean; exposure_mode: string; csrf_token: string }>(
+      '/api/auth/session',
+      { method: 'POST', body: JSON.stringify({ token }) },
+    ),
+
+  logoutAdminSession: () =>
+    requestJson<{ authenticated: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  listAdminBackups: () =>
+    requestJson<{ total: number; backups: BackupRecordItem[] }>('/api/admin/backups'),
+
+  createAdminBackup: (label = 'manual') =>
+    requestJson<{ backup: BackupRecordItem }>(
+      `/api/admin/backups?label=${encodeURIComponent(label)}`,
+      { method: 'POST' },
+    ),
+
+  verifyAdminBackup: (backupId: number) =>
+    requestJson<{ ok: boolean; backup_id: number; status: string; message: string }>(
+      `/api/admin/backups/${backupId}/verify`,
+      { method: 'POST' },
+    ),
+
+  restoreAdminBackup: (backupId: number) =>
+    requestJson<{ restored: boolean; backup_id: number; message: string }>(
+      `/api/admin/backups/${backupId}/restore`,
+      { method: 'POST' },
     ),
 };
