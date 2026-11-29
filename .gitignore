@@ -24,6 +24,7 @@ htmlcov/
 .env
 .env.*
 !.env.example
+.omniplaylist_admin_token
 cookies.txt
 ytmusic_auth.json
 amazon_cookies.json
@@ -38,6 +39,7 @@ amazon_cookies.json
 *.sqlite
 *.sqlite3
 backups/
+exports/
 
 # ==========================================
 # Mídia, Downloads & Caches Temporários
@@ -60,6 +62,7 @@ temp/
 # IDEs, Agentes Locais & Sistema Operacional
 # ==========================================
 .claude/settings.local.json
+.agents/node_modules/
 .vscode/
 .idea/
 .DS_Store

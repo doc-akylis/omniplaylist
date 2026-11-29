@@ -1,6 +1,9 @@
 from functools import lru_cache
 from pathlib import Path
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app import APP_VERSION
 
 
 class Settings(BaseSettings):
@@ -13,10 +16,16 @@ class Settings(BaseSettings):
     )
 
     APP_NAME: str = "OmniPlaylist"
-    APP_ENV: str = "development"
-    DEBUG: bool = True
-    HOST: str = "0.0.0.0"
+    APP_VERSION: str = APP_VERSION
+    APP_ENV: str = "local"
+    DEBUG: bool = False
+    HOST: str = "127.0.0.1"
+    ALLOW_LAN: bool = False
     PORT: int = 8000
+
+    ADMIN_TOKEN: str = ""
+    ADMIN_TOKEN_FILE: Path = Path("./.omniplaylist_admin_token")
+    ALLOWED_MEDIA_DIRS: str = ""
 
     DATABASE_URL: str = "sqlite:///./omniplaylist.db"
     DOWNLOAD_DIR: Path = Path("./downloads")
@@ -24,7 +33,7 @@ class Settings(BaseSettings):
     # Spotify credentials
     SPOTIFY_CLIENT_ID: str = ""
     SPOTIFY_CLIENT_SECRET: str = ""
-    SPOTIFY_REDIRECT_URI: str = "http://localhost:8000/callback/spotify"
+    SPOTIFY_REDIRECT_URI: str = "http://127.0.0.1:8000/callback/spotify"
 
     # YouTube Music
     YTMUSIC_AUTH_FILE: str = "./ytmusic_auth.json"
@@ -49,6 +58,33 @@ class Settings(BaseSettings):
     RIGHTS_FOUNDRY_API_KEY: str = ""
     QOBUZ_APP_ID: str = ""
     QOBUZ_USER_TOKEN: str = ""
+
+    def effective_bind_host(self) -> str:
+        """Return safe bind host: 127.0.0.1 unless ALLOW_LAN=True is explicitly enabled."""
+        host = (self.HOST or "127.0.0.1").strip()
+        if self.ALLOW_LAN:
+            return "0.0.0.0" if host in ("127.0.0.1", "localhost") else host
+        if host not in ("127.0.0.1", "::1", "localhost"):
+            return "127.0.0.1"
+        return host
+
+    def exposure_mode(self) -> str:
+        """Explicit exposure mode reported in UI, logs, and /api/system/security."""
+        bind_host = self.effective_bind_host()
+        if self.ALLOW_LAN or bind_host not in ("127.0.0.1", "::1", "localhost"):
+            return "LAN_EXPOSED"
+        return "LOCAL_ONLY"
+
+    def authorized_media_dirs(self) -> list[Path]:
+        """Return canonical list of authorized local media directories for audio streaming/analysis."""
+        dirs: list[Path] = [self.DOWNLOAD_DIR.resolve()]
+        for raw in (self.ALLOWED_MEDIA_DIRS or "").split(","):
+            clean = raw.strip()
+            if clean:
+                resolved = Path(clean).resolve()
+                if resolved not in dirs:
+                    dirs.append(resolved)
+        return dirs
 
 
 @lru_cache
