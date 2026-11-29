@@ -1,18 +1,45 @@
 import asyncio
-from datetime import datetime, timezone
-from pathlib import Path
 import re
+import secrets
 import shutil
-from typing import Any, Optional
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlmodel import Session, select
 
+from app import APP_VERSION
 from app.config import get_settings
-from app.core.database import get_session, engine
-from app.core.models import ExportConfig, Playlist, UnifiedTrack
+from app.core.auth import (
+    ADMIN_SESSION_COOKIE,
+    CSRF_COOKIE,
+    SESSION_TTL_SECONDS,
+    get_token_manager,
+    is_request_admin_authenticated,
+    is_same_origin,
+    require_admin,
+    require_read_access,
+    verify_websocket_access,
+)
+from app.core.credentials import CredentialValidationError, persist_env_credentials
+from app.core.database import engine, get_schema_version, get_session
+from app.core.models import BackupRecord, ExportConfig, Playlist, UnifiedTrack
+from app.core.security import SecurityValidationError, validate_authorized_audio_path
 from app.engines.audio_analyzer import AudioAnalyzer
+from app.engines.backup_engine import BackupEngine
 from app.engines.deduplicator import Deduplicator
 from app.engines.dj_intelligence import DJIntelligenceEngine
 from app.engines.exporter import PlaylistExporter
@@ -29,6 +56,7 @@ from app.providers.musicbrainz import MusicBrainzProvider
 
 router = APIRouter(prefix="/api", tags=["api"])
 exporter = PlaylistExporter()
+backup_engine = BackupEngine()
 lyrics_engine = LyricsEngine()
 deezer_provider = DeezerProvider()
 itunes_provider = ITunesProvider()
@@ -68,9 +96,133 @@ class ConnectionManager:
 ws_manager = ConnectionManager()
 
 
+class AdminSessionRequest(BaseModel):
+    """Login request exchanging local admin token for an HttpOnly session cookie."""
+
+    token: str
+
+
+@router.get("/system/security")
+def get_security_status(request: Request):
+    """Report server bind mode, exposure mode, auth state, and recovery instructions without secrets."""
+    cfg = get_settings()
+    return {
+        "version": APP_VERSION,
+        "app_env": cfg.APP_ENV,
+        "debug": cfg.DEBUG,
+        "bind_host": cfg.effective_bind_host(),
+        "allow_lan": cfg.ALLOW_LAN,
+        "exposure_mode": cfg.exposure_mode(),
+        "admin_authenticated": is_request_admin_authenticated(request),
+        "admin_token_configured_via": "env" if bool((cfg.ADMIN_TOKEN or "").strip()) else "local_file",
+        "admin_token_file": str(cfg.ADMIN_TOKEN_FILE),
+        "allowed_media_dirs": [str(p) for p in cfg.authorized_media_dirs()],
+        "schema_version": get_schema_version(),
+        "recovery_command": "python -m app.core.auth rotate-token --reveal",
+    }
+
+
+@router.post("/auth/session")
+def create_admin_session(payload: AdminSessionRequest, request: Request, response: Response):
+    """Exchange a valid local admin token for an HttpOnly session + strict double-submit CSRF cookie."""
+    if not is_same_origin(request.headers):
+        raise HTTPException(status_code=403, detail="Origem da requisição não permitida.")
+
+    mgr = get_token_manager()
+    if not mgr.verify_token(payload.token):
+        raise HTTPException(status_code=401, detail="Token administrativo inválido.")
+
+    session_val = mgr.sign_session(ttl_seconds=SESSION_TTL_SECONDS)
+    csrf_val = secrets.token_urlsafe(24)
+    is_https = request.url.scheme == "https"
+
+    response.set_cookie(
+        key=ADMIN_SESSION_COOKIE,
+        value=session_val,
+        httponly=True,
+        samesite="strict",
+        secure=is_https,
+        max_age=SESSION_TTL_SECONDS,
+        path="/",
+    )
+    response.set_cookie(
+        key=CSRF_COOKIE,
+        value=csrf_val,
+        httponly=False,
+        samesite="strict",
+        secure=is_https,
+        max_age=SESSION_TTL_SECONDS,
+        path="/",
+    )
+    return {
+        "authenticated": True,
+        "exposure_mode": get_settings().exposure_mode(),
+        "csrf_token": csrf_val,
+    }
+
+
+@router.post("/auth/logout")
+def logout_admin_session(request: Request, response: Response):
+    """Clear local admin session and CSRF cookies."""
+    if not is_same_origin(request.headers) and not is_request_admin_authenticated(request):
+        raise HTTPException(status_code=403, detail="Origem não permitida para logout.")
+    response.delete_cookie(key=ADMIN_SESSION_COOKIE, path="/")
+    response.delete_cookie(key=CSRF_COOKIE, path="/")
+    return {"authenticated": False}
+
+
+@router.get("/admin/backups", dependencies=[Depends(require_admin)])
+def list_admin_backups(session: Session = Depends(get_session)):
+    """List verified SQLite snapshots recorded in the local database."""
+    rows = session.exec(select(BackupRecord).order_by(BackupRecord.created_at.desc())).all()
+    return {"total": len(rows), "backups": [r.model_dump(mode="json") for r in rows]}
+
+
+@router.post("/admin/backups", dependencies=[Depends(require_admin)])
+def create_admin_backup(label: str = Query("manual", max_length=40), session: Session = Depends(get_session)):
+    """Create a secret-free SQLite online backup with SHA-256 manifest."""
+    rec = backup_engine.create_backup(session=session, label=label)
+    return {"backup": rec.model_dump(mode="json")}
+
+
+@router.post("/admin/backups/{backup_id}/verify", dependencies=[Depends(require_admin)])
+def verify_admin_backup(backup_id: int, session: Session = Depends(get_session)):
+    """Verify ZIP CRC, manifest SHA-256, secret exclusion, and SQLite PRAGMA integrity_check."""
+    rec = session.get(BackupRecord, backup_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Backup não encontrado.")
+    zip_path = Path(rec.file_path).resolve()
+    if not zip_path.is_relative_to(backup_engine.backup_dir.resolve()):
+        raise HTTPException(status_code=403, detail="Caminho de backup fora do diretório autorizado.")
+    ok, message = backup_engine.verify_backup_integrity(zip_path, expected_sha256=rec.checksum_sha256)
+    rec.status = "valid" if ok else "corrupted"
+    session.add(rec)
+    session.commit()
+    return {"ok": ok, "backup_id": backup_id, "status": rec.status, "message": message}
+
+
+@router.post("/admin/backups/{backup_id}/restore", dependencies=[Depends(require_admin)])
+def restore_admin_backup(backup_id: int, session: Session = Depends(get_session)):
+    """Atomically restore database from a verified backup after taking a pre-restore safety snapshot."""
+    rec = session.get(BackupRecord, backup_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Backup não encontrado.")
+    zip_path = Path(rec.file_path).resolve()
+    if not zip_path.is_relative_to(backup_engine.backup_dir.resolve()):
+        raise HTTPException(status_code=403, detail="Caminho de backup fora do diretório autorizado.")
+    expected_sha = rec.checksum_sha256
+    session.close()
+    ok, message = backup_engine.restore_backup(zip_path, target_engine=engine, expected_sha256=expected_sha)
+    if not ok:
+        raise HTTPException(status_code=400, detail=message)
+    return {"restored": True, "backup_id": backup_id, "message": message}
+
+
 @router.websocket("/ws/progress")
 async def websocket_progress_endpoint(websocket: WebSocket):
     """WebSocket endpoint streaming live sync, download, and matching events."""
+    if not await verify_websocket_access(websocket):
+        return
     await ws_manager.connect(websocket)
     try:
         while True:
@@ -80,19 +232,23 @@ async def websocket_progress_endpoint(websocket: WebSocket):
         ws_manager.disconnect(websocket)
 
 
-@router.get("/tracks", response_model=list[UnifiedTrack])
-def list_tracks(offset: int = 0, limit: int = 500, session: Session = Depends(get_session)):
+@router.get("/tracks", response_model=list[UnifiedTrack], dependencies=[Depends(require_read_access)])
+def list_tracks(
+    offset: int = Query(0, ge=0),
+    limit: int = Query(500, ge=1, le=2000),
+    session: Session = Depends(get_session),
+):
     """Fetch stored tracks paginated."""
     return session.exec(select(UnifiedTrack).offset(offset).limit(limit)).all()
 
 
-@router.get("/playlists", response_model=list[Playlist])
+@router.get("/playlists", response_model=list[Playlist], dependencies=[Depends(require_read_access)])
 def list_playlists(session: Session = Depends(get_session)):
     """Fetch all playlists."""
     return session.exec(select(Playlist)).all()
 
 
-@router.get("/playlists/{playlist_id}")
+@router.get("/playlists/{playlist_id}", dependencies=[Depends(require_read_access)])
 def get_playlist_details(playlist_id: int, session: Session = Depends(get_session)):
     """Get single playlist and its assigned tracks."""
     playlist = session.get(Playlist, playlist_id)
@@ -101,14 +257,17 @@ def get_playlist_details(playlist_id: int, session: Session = Depends(get_sessio
     return {"playlist": playlist, "tracks": playlist.tracks}
 
 
-@router.post("/playlists/export")
+@router.post("/playlists/export", dependencies=[Depends(require_admin)])
 def export_playlist(config: ExportConfig, session: Session = Depends(get_session)):
     """Trigger multi-format export for a given playlist."""
     playlist = session.get(Playlist, config.playlist_id)
     if not playlist:
         raise HTTPException(status_code=404, detail="Playlist not found")
 
-    file_path = exporter.export(playlist, playlist.tracks, config)
+    try:
+        file_path = exporter.export(playlist, playlist.tracks, config)
+    except SecurityValidationError as sec_err:
+        raise HTTPException(status_code=403, detail=str(sec_err)) from sec_err
     return {
         "status": "success",
         "format": config.format,
@@ -116,24 +275,34 @@ def export_playlist(config: ExportConfig, session: Session = Depends(get_session
     }
 
 
-@router.get("/audio/stream/{track_id}")
+@router.get("/audio/stream/{track_id}", dependencies=[Depends(require_read_access)])
 def stream_audio(track_id: int, session: Session = Depends(get_session)):
-    """Stream local audio file for playback in the NiceGUI player."""
+    """Stream validated local audio file from authorized media directories only."""
     track = session.get(UnifiedTrack, track_id)
     if not track:
         raise HTTPException(status_code=404, detail="Track not found")
-    if not track.local_path or not Path(track.local_path).exists():
+    if not track.local_path:
         raise HTTPException(status_code=404, detail="Audio file not downloaded locally")
 
-    file_path = Path(track.local_path)
+    try:
+        safe_path, mime_type = validate_authorized_audio_path(
+            track.local_path,
+            get_settings().authorized_media_dirs(),
+            check_magic_bytes=True,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Audio file not downloaded locally") from exc
+    except SecurityValidationError as sec_err:
+        raise HTTPException(status_code=403, detail=str(sec_err)) from sec_err
+
     return FileResponse(
-        path=file_path,
-        media_type="audio/mpeg",
-        filename=file_path.name,
+        path=safe_path,
+        media_type=mime_type,
+        filename=safe_path.name,
     )
 
 
-@router.get("/lyrics/{track_id}")
+@router.get("/lyrics/{track_id}", dependencies=[Depends(require_read_access)])
 async def get_lyrics(track_id: int, session: Session = Depends(get_session)):
     """Get lyrics (synced LRC and plain text), fetching on-demand if missing."""
     track = session.get(UnifiedTrack, track_id)
@@ -158,14 +327,14 @@ async def get_lyrics(track_id: int, session: Session = Depends(get_session)):
     }
 
 
-@router.get("/search/deezer")
-async def search_deezer(q: str = Query(..., min_length=1), limit: int = 15):
+@router.get("/search/deezer", dependencies=[Depends(require_read_access)])
+async def search_deezer(q: str = Query(..., min_length=1), limit: int = Query(15, ge=1, le=50)):
     """Search Deezer catalog directly without requiring authentication."""
     tracks = await deezer_provider.search_tracks(query=q, limit=limit)
     return tracks
 
 
-@router.post("/tracks/import_deezer/{deezer_id}")
+@router.post("/tracks/import_deezer/{deezer_id}", dependencies=[Depends(require_admin)])
 async def import_deezer_track(deezer_id: str, session: Session = Depends(get_session)):
     """Import a track from Deezer directly into the local SQLite database."""
     track = await deezer_provider.get_track(deezer_id)
@@ -175,13 +344,9 @@ async def import_deezer_track(deezer_id: str, session: Session = Depends(get_ses
     # Check if already exists by ISRC or deezer_id
     existing = None
     if track.isrc:
-        existing = session.exec(
-            select(UnifiedTrack).where(UnifiedTrack.isrc == track.isrc)
-        ).first()
+        existing = session.exec(select(UnifiedTrack).where(UnifiedTrack.isrc == track.isrc)).first()
     if not existing:
-        existing = session.exec(
-            select(UnifiedTrack).where(UnifiedTrack.deezer_id == str(deezer_id))
-        ).first()
+        existing = session.exec(select(UnifiedTrack).where(UnifiedTrack.deezer_id == str(deezer_id))).first()
 
     if existing:
         return {"status": "already_exists", "track": existing}
@@ -194,37 +359,47 @@ async def import_deezer_track(deezer_id: str, session: Session = Depends(get_ses
 
 # ============ Technical Analysis Endpoints ============
 
-@router.post("/tracks/{track_id}/analyze")
+
+@router.post("/tracks/{track_id}/analyze", dependencies=[Depends(require_admin)])
 async def analyze_track(track_id: int, force: bool = False, session: Session = Depends(get_session)):
     """Dispara análise técnica sob demanda para uma faixa (FFmpeg/ffprobe single-pass)."""
     track = session.get(UnifiedTrack, track_id)
     if not track:
         raise HTTPException(status_code=404, detail="Track not found")
-    if not track.local_path or not Path(track.local_path).exists():
+    if not track.local_path:
         raise HTTPException(status_code=404, detail="Audio file not downloaded locally")
+    try:
+        validate_authorized_audio_path(track.local_path, get_settings().authorized_media_dirs(), check_magic_bytes=True)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Audio file not downloaded locally") from exc
+    except SecurityValidationError as sec_err:
+        raise HTTPException(status_code=403, detail=str(sec_err)) from sec_err
 
     result = await tech_engine.analyze_and_persist(track, session, force=force)
     return {"status": "success" if result else "skipped", "track_id": track_id, "analyzed": result}
 
 
-@router.post("/library/analyze")
+@router.post("/library/analyze", dependencies=[Depends(require_admin)])
 async def analyze_library(background: BackgroundTasks, force: bool = False):
     """Dispara análise técnica em background para toda a biblioteca com local_path."""
+
     async def run_analysis():
         stats = await tech_engine.analyze_library(
             session_factory=lambda: Session(engine),
             force=force,
         )
-        await ws_manager.broadcast({
-            "type": "analysis_complete",
-            "stats": stats,
-        })
+        await ws_manager.broadcast(
+            {
+                "type": "analysis_complete",
+                "stats": stats,
+            }
+        )
 
     background.add_task(run_analysis)
     return {"status": "started", "message": "Análise técnica iniciada em background"}
 
 
-@router.get("/tracks/{track_id}/technical")
+@router.get("/tracks/{track_id}/technical", dependencies=[Depends(require_read_access)])
 def get_technical_info(track_id: int, session: Session = Depends(get_session)):
     """Retorna todas as métricas técnicas persistidas para uma faixa."""
     track = session.get(UnifiedTrack, track_id)
@@ -269,16 +444,21 @@ def get_technical_info(track_id: int, session: Session = Depends(get_session)):
 
 # ============ Musical Analysis Endpoints (DJ Mode 2.0) ============
 
-@router.post("/tracks/{track_id}/analyze-musical")
-async def analyze_track_musical(
-    track_id: int, force: bool = False, session: Session = Depends(get_session)
-):
+
+@router.post("/tracks/{track_id}/analyze-musical", dependencies=[Depends(require_admin)])
+async def analyze_track_musical(track_id: int, force: bool = False, session: Session = Depends(get_session)):
     """Dispara análise musical prévia (BPM, beatgrid, Camelot, seções) em thread worker."""
     track = session.get(UnifiedTrack, track_id)
     if not track:
         raise HTTPException(status_code=404, detail="Track not found")
-    if not track.local_path or not Path(track.local_path).exists():
+    if not track.local_path:
         raise HTTPException(status_code=404, detail="Audio file not downloaded locally")
+    try:
+        validate_authorized_audio_path(track.local_path, get_settings().authorized_media_dirs(), check_magic_bytes=True)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Audio file not downloaded locally") from exc
+    except SecurityValidationError as sec_err:
+        raise HTTPException(status_code=403, detail=str(sec_err)) from sec_err
 
     result = await musical_engine.analyze_and_persist(track, session, force=force)
     return {
@@ -292,24 +472,27 @@ async def analyze_track_musical(
     }
 
 
-@router.post("/library/analyze-musical")
+@router.post("/library/analyze-musical", dependencies=[Depends(require_admin)])
 async def analyze_library_musical(background: BackgroundTasks, force: bool = False):
     """Dispara análise musical em background para toda a biblioteca com local_path."""
+
     async def run_musical_analysis():
         stats = await musical_engine.analyze_library(
             session_factory=lambda: Session(engine),
             force=force,
         )
-        await ws_manager.broadcast({
-            "type": "musical_analysis_complete",
-            "stats": stats,
-        })
+        await ws_manager.broadcast(
+            {
+                "type": "musical_analysis_complete",
+                "stats": stats,
+            }
+        )
 
     background.add_task(run_musical_analysis)
     return {"status": "started", "message": "Análise musical iniciada em background"}
 
 
-@router.get("/tracks/{track_id}/dj-profile")
+@router.get("/tracks/{track_id}/dj-profile", dependencies=[Depends(require_read_access)])
 def get_dj_profile(track_id: int, session: Session = Depends(get_session)):
     """Retorna telemetria consolidada (metadados, análise técnica FFmpeg e musical Librosa) para o DJ Mode 2.0."""
     track = session.get(UnifiedTrack, track_id)
@@ -365,10 +548,9 @@ def get_dj_profile(track_id: int, session: Session = Depends(get_session)):
 
 # ============ Metadata Enrichment & DJ Intelligence Endpoints ============
 
-@router.post("/tracks/{track_id}/enrich")
-async def enrich_track(
-    track_id: int, force: bool = False, session: Session = Depends(get_session)
-):
+
+@router.post("/tracks/{track_id}/enrich", dependencies=[Depends(require_admin)])
+async def enrich_track(track_id: int, force: bool = False, session: Session = Depends(get_session)):
     """Enriquece metadados, capa HD, ISRC, letras LRCLIB e tags via cadeia de fallbacks."""
     track = session.get(UnifiedTrack, track_id)
     if not track:
@@ -391,24 +573,27 @@ async def enrich_track(
     }
 
 
-@router.post("/library/enrich")
+@router.post("/library/enrich", dependencies=[Depends(require_admin)])
 async def enrich_library(background: BackgroundTasks, force: bool = False):
     """Dispara enriquecimento de metadados em background para toda a biblioteca."""
+
     async def run_enrichment():
         stats = await enrichment_engine.enrich_library(
             session_factory=lambda: Session(engine),
             force=force,
         )
-        await ws_manager.broadcast({
-            "type": "enrichment_complete",
-            "stats": stats,
-        })
+        await ws_manager.broadcast(
+            {
+                "type": "enrichment_complete",
+                "stats": stats,
+            }
+        )
 
     background.add_task(run_enrichment)
     return {"status": "started", "message": "Enriquecimento de metadados iniciado em background"}
 
 
-@router.get("/tracks/{track_id}/next-recommendations")
+@router.get("/tracks/{track_id}/next-recommendations", dependencies=[Depends(require_read_access)])
 def get_next_track_recommendations(
     track_id: int,
     limit: int = Query(8, ge=1, le=25),
@@ -421,10 +606,7 @@ def get_next_track_recommendations(
 
     catalog = session.exec(select(UnifiedTrack)).all()
     recs = dj_intelligence.recommend_next_tracks(track, catalog, limit=limit)
-    serialized = [
-        {k: v for k, v in rec.items() if k != "track"}
-        for rec in recs
-    ]
+    serialized = [{k: v for k, v in rec.items() if k != "track"} for rec in recs]
     return {
         "track_id": track.id,
         "title": track.title,
@@ -437,38 +619,39 @@ def get_next_track_recommendations(
 
 # ============ Omnichannel Search, AcoustID, Discovery & Provider Health ============
 
+
 class OnlineTrackImportRequest(BaseModel):
     """Payload to import an online track into the unified SQLite library."""
 
     title: str
     artist: str
-    album: Optional[str] = None
-    isrc: Optional[str] = None
-    duration_ms: Optional[int] = None
-    cover_url: Optional[str] = None
-    hd_cover_url: Optional[str] = None
-    preview_url: Optional[str] = None
-    release_year: Optional[int] = None
-    deezer_id: Optional[str] = None
-    musicbrainz_recording_id: Optional[str] = None
+    album: str | None = None
+    isrc: str | None = None
+    duration_ms: int | None = None
+    cover_url: str | None = None
+    hd_cover_url: str | None = None
+    preview_url: str | None = None
+    release_year: int | None = None
+    deezer_id: str | None = None
+    musicbrainz_recording_id: str | None = None
     genres_raw: str = ""
-    lyrics_synced: Optional[str] = None
-    lyrics_plain: Optional[str] = None
+    lyrics_synced: str | None = None
+    lyrics_plain: str | None = None
     enrich: bool = True
 
 
 class TrackUpdateRequest(BaseModel):
     """Editable track metadata fields (Beets-style manager)."""
 
-    title: Optional[str] = None
-    artist: Optional[str] = None
-    album: Optional[str] = None
-    genres_raw: Optional[str] = None
-    release_year: Optional[int] = None
-    isrc: Optional[str] = None
-    bpm: Optional[float] = None
-    key: Optional[str] = None
-    camelot_code: Optional[str] = None
+    title: str | None = None
+    artist: str | None = None
+    album: str | None = None
+    genres_raw: str | None = None
+    release_year: int | None = None
+    isrc: str | None = None
+    bpm: float | None = None
+    key: str | None = None
+    camelot_code: str | None = None
 
 
 class MergeDuplicatesRequest(BaseModel):
@@ -486,7 +669,7 @@ class ProviderSettingsRequest(BaseModel):
     ACOUSTID_API_KEY: str = ""
 
 
-def _norm_meta_key(artist: Optional[str], title: Optional[str]) -> str:
+def _norm_meta_key(artist: str | None, title: str | None) -> str:
     a = re.sub(r"\W+", " ", (artist or "").lower()).strip()
     t = re.sub(r"\W+", " ", (title or "").lower()).strip()
     return f"{a}::{t}"
@@ -499,7 +682,7 @@ async def _safe_with_timeout(coro: Any, timeout: float = 4.0, default: Any = Non
         return default
 
 
-@router.get("/search/omni")
+@router.get("/search/omni", dependencies=[Depends(require_read_access)])
 async def omni_search(
     q: str = Query(..., min_length=1),
     mode: str = Query("all", pattern="^(all|local|online)$"),
@@ -510,12 +693,8 @@ async def omni_search(
     query_lower = query_clean.lower()
 
     local_tracks = session.exec(select(UnifiedTrack)).all()
-    local_by_isrc: dict[str, UnifiedTrack] = {
-        t.isrc.strip().upper(): t for t in local_tracks if t.isrc
-    }
-    local_by_meta: dict[str, UnifiedTrack] = {
-        _norm_meta_key(t.artist, t.title): t for t in local_tracks
-    }
+    local_by_isrc: dict[str, UnifiedTrack] = {t.isrc.strip().upper(): t for t in local_tracks if t.isrc}
+    local_by_meta: dict[str, UnifiedTrack] = {_norm_meta_key(t.artist, t.title): t for t in local_tracks}
 
     local_hits: list[UnifiedTrack] = []
     if mode in ("all", "local"):
@@ -618,9 +797,9 @@ async def omni_search(
 
     # 2. Deezer hits
     for d in deezer_hits or []:
-        matched_local = (
-            local_by_isrc.get(d.isrc.strip().upper()) if d.isrc else None
-        ) or local_by_meta.get(_norm_meta_key(d.artist, d.title))
+        matched_local = (local_by_isrc.get(d.isrc.strip().upper()) if d.isrc else None) or local_by_meta.get(
+            _norm_meta_key(d.artist, d.title)
+        )
         _upsert(
             {
                 "id": f"deezer-{d.deezer_id or _norm_meta_key(d.artist, d.title)}",
@@ -682,9 +861,9 @@ async def omni_search(
     for mb in mb_hits or []:
         if not mb.title or not mb.artist:
             continue
-        matched_local = (
-            local_by_isrc.get(mb.isrc.strip().upper()) if mb.isrc else None
-        ) or local_by_meta.get(_norm_meta_key(mb.artist, mb.title))
+        matched_local = (local_by_isrc.get(mb.isrc.strip().upper()) if mb.isrc else None) or local_by_meta.get(
+            _norm_meta_key(mb.artist, mb.title)
+        )
         mb_sources = ["musicbrainz"] + (["cover_art_archive"] if mb.hd_cover_url else [])
         _upsert(
             {
@@ -752,7 +931,7 @@ async def omni_search(
     return {"query": query_clean, "mode": mode, "count": len(results), "results": results}
 
 
-@router.post("/tracks/import-online")
+@router.post("/tracks/import-online", dependencies=[Depends(require_admin)])
 async def import_online_track(
     payload: OnlineTrackImportRequest,
     session: Session = Depends(get_session),
@@ -760,18 +939,12 @@ async def import_online_track(
     """Import an online track into UnifiedTrack and optionally trigger full cascade enrichment."""
     existing = None
     if payload.isrc:
-        existing = session.exec(
-            select(UnifiedTrack).where(UnifiedTrack.isrc == payload.isrc.strip().upper())
-        ).first()
+        existing = session.exec(select(UnifiedTrack).where(UnifiedTrack.isrc == payload.isrc.strip().upper())).first()
     if not existing and payload.deezer_id:
-        existing = session.exec(
-            select(UnifiedTrack).where(UnifiedTrack.deezer_id == payload.deezer_id)
-        ).first()
+        existing = session.exec(select(UnifiedTrack).where(UnifiedTrack.deezer_id == payload.deezer_id)).first()
     if not existing and payload.musicbrainz_recording_id:
         existing = session.exec(
-            select(UnifiedTrack).where(
-                UnifiedTrack.musicbrainz_recording_id == payload.musicbrainz_recording_id
-            )
+            select(UnifiedTrack).where(UnifiedTrack.musicbrainz_recording_id == payload.musicbrainz_recording_id)
         ).first()
     if not existing:
         target_key = _norm_meta_key(payload.artist, payload.title)
@@ -812,14 +985,22 @@ async def import_online_track(
     return {"status": status, "track": track, "enrichment": enrich_info}
 
 
-@router.post("/tracks/{track_id}/identify-acoustid")
+@router.post("/tracks/{track_id}/identify-acoustid", dependencies=[Depends(require_admin)])
 async def identify_track_acoustid(track_id: int, session: Session = Depends(get_session)):
     """Run on-demand AcoustID (fpcalc) acoustic fingerprint identification for a local track."""
     track = session.get(UnifiedTrack, track_id)
     if not track:
         raise HTTPException(status_code=404, detail="Track not found")
-    if not track.local_path or not Path(track.local_path).exists():
+    if not track.local_path:
         raise HTTPException(status_code=404, detail="Audio file not available locally")
+    try:
+        safe_path, _ = validate_authorized_audio_path(
+            track.local_path, get_settings().authorized_media_dirs(), check_magic_bytes=True
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Audio file not available locally") from exc
+    except SecurityValidationError as sec_err:
+        raise HTTPException(status_code=403, detail=str(sec_err)) from sec_err
 
     if not acoustid_provider.is_available():
         return {
@@ -829,7 +1010,7 @@ async def identify_track_acoustid(track_id: int, session: Session = Depends(get_
             "track_id": track_id,
         }
 
-    match = await acoustid_provider.identify_file(Path(track.local_path))
+    match = await acoustid_provider.identify_file(safe_path)
     if not match:
         return {
             "identified": False,
@@ -846,7 +1027,7 @@ async def identify_track_acoustid(track_id: int, session: Session = Depends(get_
         track.title = match.title
     if match.artist and track.artist in ("", "Unknown", "Unknown Artist"):
         track.artist = match.artist
-    track.updated_at = datetime.now(timezone.utc)
+    track.updated_at = datetime.now(UTC)
     session.add(track)
     session.commit()
     session.refresh(track)
@@ -863,16 +1044,22 @@ async def identify_track_acoustid(track_id: int, session: Session = Depends(get_
     }
 
 
-@router.get("/discovery/recommendations")
+@router.get("/discovery/recommendations", dependencies=[Depends(require_read_access)])
 async def get_discovery_recommendations(
-    track_id: Optional[int] = None,
+    track_id: int | None = None,
     limit: int = Query(10, ge=1, le=25),
     session: Session = Depends(get_session),
 ):
     """Combine DJIntelligenceEngine, Last.fm, and ListenBrainz for harmonic + online discovery."""
     catalog = session.exec(select(UnifiedTrack)).all()
     if not catalog:
-        return {"seed_track": None, "local_dj_recommendations": [], "lastfm_similar": [], "listenbrainz_similar": [], "tags": []}
+        return {
+            "seed_track": None,
+            "local_dj_recommendations": [],
+            "lastfm_similar": [],
+            "listenbrainz_similar": [],
+            "tags": [],
+        }
 
     seed = session.get(UnifiedTrack, track_id) if track_id else catalog[0]
     if not seed:
@@ -886,9 +1073,7 @@ async def get_discovery_recommendations(
     lastfm_similar, lastfm_tags, lb_similar = await asyncio.gather(
         _safe_with_timeout(lfm.get_similar_tracks(seed.artist, seed.title, limit=limit), 4.0, []),
         _safe_with_timeout(lfm.get_track_tags(seed.artist, seed.title, limit=10), 4.0, []),
-        _safe_with_timeout(
-            lb.get_similar_recordings(seed.musicbrainz_recording_id or "", limit=limit), 4.0, []
-        ),
+        _safe_with_timeout(lb.get_similar_recordings(seed.musicbrainz_recording_id or "", limit=limit), 4.0, []),
     )
 
     return {
@@ -907,7 +1092,7 @@ async def get_discovery_recommendations(
     }
 
 
-@router.get("/health/providers")
+@router.get("/health/providers", dependencies=[Depends(require_read_access)])
 def get_providers_health():
     """Report live readiness of all 8 metadata/discovery APIs plus FFmpeg and Librosa."""
     cfg = get_settings()
@@ -917,6 +1102,7 @@ def get_providers_health():
 
     try:
         import librosa
+
         librosa_ver = getattr(librosa, "__version__", "installed")
     except Exception:
         librosa_ver = None
@@ -926,11 +1112,41 @@ def get_providers_health():
     has_ac = bool(cfg.ACOUSTID_API_KEY and cfg.ACOUSTID_API_KEY.strip())
 
     providers = [
-        {"id": "musicbrainz", "name": "MusicBrainz", "requires_key": False, "status": "active", "detail": "Rate limit estrito 1 req/s + User-Agent"},
-        {"id": "cover_art_archive", "name": "Cover Art Archive", "requires_key": False, "status": "active", "detail": "Capas HD oficiais sem chave"},
-        {"id": "lrclib", "name": "LRCLIB", "requires_key": False, "status": "active", "detail": "Letras sincronizadas (.lrc) e simples"},
-        {"id": "itunes", "name": "iTunes Search API", "requires_key": False, "status": "active", "detail": "Capas 1400x1400 e prévias AAC 30s"},
-        {"id": "deezer", "name": "Deezer API", "requires_key": False, "status": "active", "detail": "ISRC, BPM de catálogo e prévias 30s"},
+        {
+            "id": "musicbrainz",
+            "name": "MusicBrainz",
+            "requires_key": False,
+            "status": "active",
+            "detail": "Rate limit estrito 1 req/s + User-Agent",
+        },
+        {
+            "id": "cover_art_archive",
+            "name": "Cover Art Archive",
+            "requires_key": False,
+            "status": "active",
+            "detail": "Capas HD oficiais sem chave",
+        },
+        {
+            "id": "lrclib",
+            "name": "LRCLIB",
+            "requires_key": False,
+            "status": "active",
+            "detail": "Letras sincronizadas (.lrc) e simples",
+        },
+        {
+            "id": "itunes",
+            "name": "iTunes Search API",
+            "requires_key": False,
+            "status": "active",
+            "detail": "Capas 1400x1400 e prévias AAC 30s",
+        },
+        {
+            "id": "deezer",
+            "name": "Deezer API",
+            "requires_key": False,
+            "status": "active",
+            "detail": "ISRC, BPM de catálogo e prévias 30s",
+        },
         {
             "id": "listenbrainz",
             "name": "ListenBrainz",
@@ -951,13 +1167,19 @@ def get_providers_health():
             "id": "acoustid",
             "name": "AcoustID (fpcalc)",
             "requires_key": True,
-            "status": "active" if (has_ac and fpcalc_path) else ("missing_fpcalc" if has_ac else "optional_unconfigured"),
+            "status": "active"
+            if (has_ac and fpcalc_path)
+            else ("missing_fpcalc" if has_ac else "optional_unconfigured"),
             "configured": has_ac,
             "fpcalc_installed": bool(fpcalc_path),
             "detail": (
                 "Chave + fpcalc prontos"
                 if (has_ac and fpcalc_path)
-                else ("Chave configurada, mas fpcalc ausente no PATH" if has_ac else "Opcional — configure ACOUSTID_API_KEY")
+                else (
+                    "Chave configurada, mas fpcalc ausente no PATH"
+                    if has_ac
+                    else "Opcional — configure ACOUSTID_API_KEY"
+                )
             ),
         },
     ]
@@ -972,7 +1194,7 @@ def get_providers_health():
     }
 
 
-@router.get("/library/duplicates")
+@router.get("/library/duplicates", dependencies=[Depends(require_read_access)])
 def get_library_duplicates(session: Session = Depends(get_session)):
     """Detect duplicate track clusters by ISRC and fuzzy metadata (Beets-style manager)."""
     tracks = session.exec(select(UnifiedTrack)).all()
@@ -990,11 +1212,9 @@ def get_library_duplicates(session: Session = Depends(get_session)):
     }
 
 
-@router.post("/library/merge-duplicates")
-def merge_library_duplicates(
-    payload: MergeDuplicatesRequest, session: Session = Depends(get_session)
-):
-    """Merge selected duplicate tracks into a primary UnifiedTrack."""
+@router.post("/library/merge-duplicates", dependencies=[Depends(require_admin)])
+def merge_library_duplicates(payload: MergeDuplicatesRequest, session: Session = Depends(get_session)):
+    """Merge selected duplicate tracks into a primary UnifiedTrack safely updating FKs."""
     primary = session.get(UnifiedTrack, payload.primary_id)
     if not primary:
         raise HTTPException(status_code=404, detail="Primary track not found")
@@ -1004,14 +1224,12 @@ def merge_library_duplicates(
     if not valid_dups:
         return {"merged": 0, "primary_id": primary.id}
 
-    merged = deduplicator.merge_tracks(primary, valid_dups, session)
+    merged = deduplicator.merge_track_group(primary, valid_dups, session)
     return {"merged": len(valid_dups), "primary": merged}
 
 
-@router.patch("/tracks/{track_id}", response_model=UnifiedTrack)
-def update_track_metadata(
-    track_id: int, payload: TrackUpdateRequest, session: Session = Depends(get_session)
-):
+@router.patch("/tracks/{track_id}", response_model=UnifiedTrack, dependencies=[Depends(require_admin)])
+def update_track_metadata(track_id: int, payload: TrackUpdateRequest, session: Session = Depends(get_session)):
     """Update editable metadata fields on a UnifiedTrack (Beets-style edit)."""
     track = session.get(UnifiedTrack, track_id)
     if not track:
@@ -1022,55 +1240,34 @@ def update_track_metadata(
         setattr(track, k, v)
     if "key" in data and data["key"] and not data.get("camelot_code"):
         track.camelot_code = AudioAnalyzer.normalize_to_camelot(data["key"])
-    track.updated_at = datetime.now(timezone.utc)
+    track.updated_at = datetime.now(UTC)
     session.add(track)
     session.commit()
     session.refresh(track)
     return track
 
 
-@router.post("/settings/providers")
+@router.post("/settings/providers", dependencies=[Depends(require_admin)])
 def save_provider_settings(payload: ProviderSettingsRequest):
-    """Persist optional API keys to .env and refresh cached Settings."""
-    env_path = Path(".env")
-    existing_lines: list[str] = []
-    if env_path.exists():
-        existing_lines = env_path.read_text(encoding="utf-8").splitlines()
-
+    """Validate and atomically persist optional API keys to .env without returning secrets."""
     updates = {
-        "LISTENBRAINZ_TOKEN": payload.LISTENBRAINZ_TOKEN.strip(),
-        "LASTFM_API_KEY": payload.LASTFM_API_KEY.strip(),
-        "ACOUSTID_API_KEY": payload.ACOUSTID_API_KEY.strip(),
+        "LISTENBRAINZ_TOKEN": payload.LISTENBRAINZ_TOKEN,
+        "LASTFM_API_KEY": payload.LASTFM_API_KEY,
+        "ACOUSTID_API_KEY": payload.ACOUSTID_API_KEY,
     }
+    try:
+        updated_keys = persist_env_credentials(Path(".env"), updates)
+    except CredentialValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    seen: set[str] = set()
-    new_lines: list[str] = []
-    for line in existing_lines:
-        stripped = line.strip()
-        replaced = False
-        for k, v in updates.items():
-            if stripped.startswith(f"{k}="):
-                new_lines.append(f"{k}={v}")
-                seen.add(k)
-                replaced = True
-                break
-        if not replaced:
-            new_lines.append(line)
-
-    for k, v in updates.items():
-        if k not in seen:
-            new_lines.append(f"{k}={v}")
-
-    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-    get_settings.cache_clear()
-
-    # Refresh module-level singletons
+    # Refresh module-level singletons from fresh settings
+    cfg = get_settings()
     global acoustid_provider, lastfm_provider, listenbrainz_provider
-    acoustid_provider = AcoustIDProvider(api_key=updates["ACOUSTID_API_KEY"])
-    lastfm_provider = LastFMProvider(api_key=updates["LASTFM_API_KEY"])
-    listenbrainz_provider = ListenBrainzProvider(token=updates["LISTENBRAINZ_TOKEN"])
+    acoustid_provider = AcoustIDProvider(api_key=cfg.ACOUSTID_API_KEY)
+    lastfm_provider = LastFMProvider(api_key=cfg.LASTFM_API_KEY)
+    listenbrainz_provider = ListenBrainzProvider(token=cfg.LISTENBRAINZ_TOKEN)
     enrichment_engine.acoustid = acoustid_provider
     enrichment_engine.lastfm = lastfm_provider
     enrichment_engine.listenbrainz = listenbrainz_provider
 
-    return {"status": "saved", "health": get_providers_health()}
+    return {"status": "saved", "updated_keys": updated_keys, "health": get_providers_health()}

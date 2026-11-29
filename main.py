@@ -1,15 +1,19 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
+
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from sqlmodel import Session
 
+from app import APP_VERSION
 from app.api.routes import router as api_router
-from app.api.v21_routes import download_studio, router as v21_router
+from app.api.v21_routes import download_studio
+from app.api.v21_routes import router as v21_router
 from app.api.v22_routes import router as v22_router
 from app.config import get_settings
-from app.core.database import engine, init_db
+from app.core.auth import get_token_manager
+from app.core.database import engine, init_db, validate_schema
 
 settings = get_settings()
 
@@ -21,17 +25,25 @@ DIST_ASSETS_DIR = DIST_DIR / "assets"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Application lifespan: initialize database and background workers."""
+    """Application lifespan: initialize database, verify schema, and recover background workers."""
     init_db()
+    validate_schema(engine)
     with Session(engine) as session:
         download_studio.recover_interrupted_jobs(session)
     settings.DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    # Ensure local admin token exists on startup (without logging plaintext secret)
+    get_token_manager().get_or_create_token()
+    print(
+        f"[OmniPlaylist {APP_VERSION}] bind={settings.effective_bind_host()}:{settings.PORT} "
+        f"exposure={settings.exposure_mode()} debug={settings.DEBUG}"
+    )
     yield
 
 
 # Initialize FastAPI app
 fastapi_app = FastAPI(
-    title=f"{settings.APP_NAME} 2.2",
+    title=f"{settings.APP_NAME} {APP_VERSION}",
+    version=APP_VERSION,
     lifespan=lifespan,
     debug=settings.DEBUG,
 )
@@ -68,7 +80,7 @@ async def serve_spa(full_path: str = ""):
 
     return HTMLResponse(
         "<!doctype html><html><body style='background:#0B0D12;color:#E5E7EB;font-family:sans-serif;padding:2rem'>"
-        "<h1>OmniPlaylist 2.0</h1><p>Frontend build not found in <code>app/ui/dist/</code>. "
+        "<h1>OmniPlaylist 2.2</h1><p>Frontend build not found in <code>app/ui/dist/</code>. "
         "Run <code>npm run build</code> inside <code>frontend/</code>.</p></body></html>"
     )
 
@@ -78,7 +90,7 @@ if __name__ == "__main__":
 
     uvicorn.run(
         "main:fastapi_app",
-        host=settings.HOST,
+        host=settings.effective_bind_host(),
         port=settings.PORT,
         reload=settings.DEBUG,
     )

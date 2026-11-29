@@ -2,30 +2,35 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
-import re
-from typing import Any, Optional
+from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field
 from sqlmodel import Session, select
 
 from app.api.v21_routes import download_studio
-from app.config import get_settings
+from app.core.auth import require_admin, require_read_access
+from app.core.credentials import (
+    ALLOWED_ENV_CREDENTIAL_KEYS,
+    CredentialValidationError,
+    persist_env_credentials,
+)
 from app.core.database import engine, get_session
+from app.core.matcher import TrackMatcher
+from app.core.models import AcquisitionRecord
+from app.engines.acquisition_engine import AcquisitionEngine
+from app.engines.download_studio import InvalidStateTransitionError
+from app.engines.music_search_engine import MusicSearchEngine
+from app.engines.source_quality_comparator import SourceQualityComparator
+from app.sources.registry import MusicSourceRegistry
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 
 def _session_factory() -> Session:
     return Session(engine)
-from app.core.matcher import TrackMatcher
-from app.core.models import AcquisitionRecord
-from app.engines.acquisition_engine import AcquisitionEngine
-from app.engines.music_search_engine import MusicSearchEngine
-from app.engines.source_quality_comparator import SourceQualityComparator
-from app.sources.registry import MusicSourceRegistry
+
 
 router = APIRouter(prefix="/api", tags=["OmniPlaylist 2.2 Discovery & Acquisition"])
 
@@ -43,43 +48,30 @@ acquisition_engine = AcquisitionEngine(
     download_studio=download_studio,
 )
 
-ALLOWED_ENV_CREDENTIAL_KEYS = {
-    "DISCOGS_TOKEN",
-    "JAMENDO_CLIENT_ID",
-    "SOUNDCLOUD_CLIENT_ID",
-    "FREESOUND_API_KEY",
-    "TIDAL_CLIENT_ID",
-    "TIDAL_CLIENT_SECRET",
-    "SEVENDIGITAL_API_KEY",
-    "SEVENDIGITAL_API_SECRET",
-    "RIGHTS_FOUNDRY_API_KEY",
-    "QOBUZ_APP_ID",
-    "QOBUZ_USER_TOKEN",
-    "SPOTIFY_CLIENT_ID",
-    "SPOTIFY_CLIENT_SECRET",
-    "ACOUSTID_API_KEY",
-    "LASTFM_API_KEY",
-    "LISTENBRAINZ_TOKEN",
-}
-
 
 class SourceToggleRequest(BaseModel):
-    enabled: Optional[bool] = None
-    priority: Optional[int] = Field(default=None, ge=1, le=500)
+    enabled: bool | None = None
+    priority: int | None = Field(default=None, ge=1, le=500)
 
 
 class CredentialsSaveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     credentials: dict[str, str]
+
+
+class ApproveJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_fingerprint: str | None = None
 
 
 class DiscoverySearchRequest(BaseModel):
     query: str = ""
     search_type: str = "track"
-    artist: Optional[str] = None
-    title: Optional[str] = None
-    album: Optional[str] = None
-    isrc: Optional[str] = None
-    provider_ids: Optional[list[str]] = None
+    artist: str | None = None
+    title: str | None = None
+    album: str | None = None
+    isrc: str | None = None
+    provider_ids: list[str] | None = None
     limit_per_provider: int = Field(default=10, ge=1, le=30)
     only_downloadable: bool = False
     use_cache: bool = True
@@ -94,19 +86,19 @@ class BatchDiscoveryRequest(BaseModel):
 
 class AutoAcquisitionRequest(BaseModel):
     query: str = ""
-    artist: Optional[str] = None
-    title: Optional[str] = None
-    album: Optional[str] = None
-    isrc: Optional[str] = None
+    artist: str | None = None
+    title: str | None = None
+    album: str | None = None
+    isrc: str | None = None
     search_type: str = "track"
-    provider_ids: Optional[list[str]] = None
+    provider_ids: list[str] | None = None
     mode: str = "ASK_BEFORE_PAID"
     profile: str = "ORIGINAL"
-    target_sample_rate_hz: Optional[int] = None
-    track_id: Optional[int] = None
-    preferred_provider_id: Optional[str] = None
-    preferred_source_item_id: Optional[str] = None
-    group_payload: Optional[dict[str, Any]] = None
+    target_sample_rate_hz: int | None = None
+    track_id: int | None = None
+    preferred_provider_id: str | None = None
+    preferred_source_item_id: str | None = None
+    group_payload: dict[str, Any] | None = None
     allow_downgrade_or_same: bool = False
 
 
@@ -116,46 +108,7 @@ class BatchAcquisitionRequest(BaseModel):
     profile: str = "ORIGINAL"
 
 
-def _persist_env_keys(updates: dict[str, str]) -> list[str]:
-    """Update whitelisted credential keys in .env and process env without storing secrets in SQLite."""
-    env_path = Path(BASE_DIR) / ".env"
-    existing_lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
-
-    applied: list[str] = []
-    clean_updates: dict[str, str] = {}
-    for k, v in updates.items():
-        if k not in ALLOWED_ENV_CREDENTIAL_KEYS:
-            raise HTTPException(status_code=400, detail=f"Chave de credencial não permitida: {k}")
-        val = (v or "").strip()
-        if "\n" in val or "\r" in val:
-            raise HTTPException(status_code=400, detail=f"Valor inválido para {k}.")
-        clean_updates[k] = val
-
-    out_lines: list[str] = []
-    seen_keys: set[str] = set()
-    key_pattern = re.compile(r"^([A-Z0-9_]+)\s*=")
-    for line in existing_lines:
-        m = key_pattern.match(line.strip())
-        if m and m.group(1) in clean_updates:
-            k = m.group(1)
-            out_lines.append(f"{k}={clean_updates[k]}")
-            seen_keys.add(k)
-        else:
-            out_lines.append(line)
-
-    for k, val in clean_updates.items():
-        if k not in seen_keys:
-            out_lines.append(f"{k}={val}")
-        os.environ[k] = val
-        applied.append(k)
-
-    env_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-    get_settings.cache_clear()
-    source_registry.refresh_defaults()
-    return applied
-
-
-@router.get("/sources")
+@router.get("/sources", dependencies=[Depends(require_read_access)])
 async def list_sources(session: Session = Depends(get_session)) -> dict[str, Any]:
     """List all registered discovery, preview, authorized, and commercial adapters with safe auth flags."""
     providers = source_registry.list_providers(session)
@@ -166,13 +119,15 @@ async def list_sources(session: Session = Depends(get_session)) -> dict[str, Any
     }
 
 
-@router.patch("/sources/{provider_id}")
+@router.patch("/sources/{provider_id}", dependencies=[Depends(require_admin)])
 async def update_source_config(
     provider_id: str,
     body: SourceToggleRequest,
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Enable/disable or adjust priority of a registered provider."""
+    if not source_registry.get_adapter(provider_id):
+        raise HTTPException(status_code=404, detail=f"Provedor não encontrado: '{provider_id}'.")
     try:
         cfg = source_registry.set_provider_config(
             session=session,
@@ -181,7 +136,7 @@ async def update_source_config(
             priority=body.priority,
         )
     except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {
         "provider_id": cfg.provider_id,
         "enabled": cfg.enabled,
@@ -189,32 +144,41 @@ async def update_source_config(
     }
 
 
-@router.post("/sources/{provider_id}/health-check")
+@router.post("/sources/{provider_id}/health-check", dependencies=[Depends(require_admin)])
 async def health_check_source(
     provider_id: str,
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Run live health check against a single source adapter."""
+    if not source_registry.get_adapter(provider_id):
+        raise HTTPException(status_code=404, detail=f"Provedor não encontrado: '{provider_id}'.")
     try:
         return await source_registry.run_health_check(session, provider_id)
     except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-@router.post("/sources/credentials")
+@router.post("/sources/credentials", dependencies=[Depends(require_admin)])
 async def save_source_credentials(
     body: CredentialsSaveRequest,
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
-    """Persist optional API keys in .env only (never returned in plaintext or written to SQLite)."""
-    updated_keys = _persist_env_keys(body.credentials)
+    """Validate and atomically persist API keys to .env (never returned in plaintext or written to SQLite)."""
+    try:
+        updated_keys = persist_env_credentials(Path(BASE_DIR) / ".env", body.credentials)
+    except CredentialValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    source_registry.refresh_defaults()
     return {
         "updated_keys": updated_keys,
         "providers": source_registry.list_providers(session),
     }
 
 
-@router.post("/discovery/search")
+@router.post("/discovery/search", dependencies=[Depends(require_admin)])
 async def discovery_search(
     body: DiscoverySearchRequest,
     session: Session = Depends(get_session),
@@ -235,7 +199,7 @@ async def discovery_search(
     )
 
 
-@router.post("/discovery/search/batch")
+@router.post("/discovery/search/batch", dependencies=[Depends(require_admin)])
 async def discovery_batch_search(
     body: BatchDiscoveryRequest,
     session: Session = Depends(get_session),
@@ -251,7 +215,7 @@ async def discovery_batch_search(
     return {"total": len(results), "results": results}
 
 
-@router.post("/acquisition/auto")
+@router.post("/acquisition/auto", dependencies=[Depends(require_admin)])
 async def acquire_track_auto(
     body: AutoAcquisitionRequest,
     session: Session = Depends(get_session),
@@ -282,7 +246,7 @@ async def acquire_track_auto(
     return result
 
 
-@router.post("/acquisition/batch")
+@router.post("/acquisition/batch", dependencies=[Depends(require_admin)])
 async def acquire_tracks_batch(
     body: BatchAcquisitionRequest,
     session: Session = Depends(get_session),
@@ -302,9 +266,10 @@ async def acquire_tracks_batch(
     return summary
 
 
-@router.post("/acquisition/jobs/{job_id}/approve")
+@router.post("/acquisition/jobs/{job_id}/approve", dependencies=[Depends(require_admin)])
 async def approve_commercial_job(
     job_id: int,
+    body: ApproveJobRequest | None = None,
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Approve an AWAITING_APPROVAL commercial acquisition job and launch it."""
@@ -313,9 +278,12 @@ async def approve_commercial_job(
             job_id=job_id,
             session=session,
             execute_now=False,
+            expected_fingerprint=body.expected_fingerprint if body else None,
         )
+    except InvalidStateTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     job = res.get("job")
     if job and job.get("status") == "QUEUED":
@@ -323,15 +291,13 @@ async def approve_commercial_job(
     return res
 
 
-@router.get("/acquisition/records")
+@router.get("/acquisition/records", dependencies=[Depends(require_read_access)])
 async def list_acquisition_records(
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=500),
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """List multi-source acquisition decision & provenance audit records."""
-    rows = session.exec(
-        select(AcquisitionRecord).order_by(AcquisitionRecord.created_at.desc()).limit(limit)
-    ).all()
+    rows = session.exec(select(AcquisitionRecord).order_by(AcquisitionRecord.created_at.desc()).limit(limit)).all()
     return {
         "total": len(rows),
         "records": [r.model_dump(mode="json") for r in rows],
