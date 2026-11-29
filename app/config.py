@@ -1,9 +1,13 @@
+import ipaddress
+import logging
 from functools import lru_cache
 from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app import APP_VERSION
+
+logger = logging.getLogger("omniplaylist.config")
 
 
 class Settings(BaseSettings):
@@ -26,6 +30,7 @@ class Settings(BaseSettings):
     ADMIN_TOKEN: str = ""
     ADMIN_TOKEN_FILE: Path = Path("./.omniplaylist_admin_token")
     ALLOWED_MEDIA_DIRS: str = ""
+    TRUSTED_PROXIES: str = ""
 
     DATABASE_URL: str = "sqlite:///./omniplaylist.db"
     DOWNLOAD_DIR: Path = Path("./downloads")
@@ -85,6 +90,19 @@ class Settings(BaseSettings):
                 if resolved not in dirs:
                     dirs.append(resolved)
         return dirs
+
+    def trusted_proxy_networks(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        """Parse explicit TRUSTED_PROXIES (comma-separated IPs/CIDRs); empty disables forwarded headers."""
+        nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        for raw in (self.TRUSTED_PROXIES or "").split(","):
+            token = raw.strip()
+            if not token:
+                continue
+            try:
+                nets.append(ipaddress.ip_network(token, strict=False))
+            except ValueError:
+                logger.warning("Ignoring invalid TRUSTED_PROXIES entry: %r", token)
+        return nets
 
 
 @lru_cache

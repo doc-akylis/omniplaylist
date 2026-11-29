@@ -11,7 +11,14 @@ from sqlmodel import Session, SQLModel, create_engine
 from starlette.websockets import WebSocketDisconnect
 
 from app.config import get_settings
-from app.core.auth import ADMIN_SESSION_COOKIE, CSRF_COOKIE, CSRF_HEADER
+from app.core.auth import (
+    _REVOKED_SESSIONS,
+    ADMIN_SESSION_COOKIE,
+    CSRF_COOKIE,
+    CSRF_HEADER,
+    get_token_manager,
+    is_same_origin,
+)
 from app.core.credentials import persist_env_credentials
 from app.core.database import get_session
 from app.core.models import UnifiedTrack
@@ -121,26 +128,258 @@ def test_admin_auth_cookie_session_and_csrf_protection(tmp_path: Path, admin_tok
 
 def test_websocket_origin_and_lan_policy(monkeypatch, admin_token: str):
     with TestClient(fastapi_app) as client:
-        # Cross-origin WS rejected
-        with pytest.raises(WebSocketDisconnect):
-            with client.websocket_connect("/api/ws/progress", headers={"Origin": "https://evil.example.com"}):
-                pass
+        # Cross-origin / cross-port / cross-scheme WS rejected
+        for bad_origin in (
+            "https://evil.example.com",
+            "http://testserver:9000",
+            "https://testserver",
+            "null",
+            "not a url",
+        ):
+            with pytest.raises(WebSocketDisconnect):
+                with client.websocket_connect("/api/ws/progress", headers={"Origin": bad_origin}):
+                    pass
 
-        # LOCAL_ONLY allows loopback client
+        # LOCAL_ONLY allows loopback client with matching Origin
         with client.websocket_connect("/api/ws/progress", headers={"Origin": "http://testserver"}) as ws:
             assert ws is not None
 
-        # LAN_EXPOSED rejects unauthenticated WS, accepts token WS
+        # Query string ?token= MUST be rejected even in LOCAL_ONLY mode
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(
+                f"/api/ws/progress?token={admin_token}", headers={"Origin": "http://testserver"}
+            ):
+                pass
+
+        # LAN_EXPOSED rejects unauthenticated WS and rejects ?token= query param
         monkeypatch.setenv("ALLOW_LAN", "true")
         get_settings.cache_clear()
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect("/api/ws/progress", headers={"Origin": "http://testserver"}):
                 pass
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(
+                f"/api/ws/progress?token={admin_token}", headers={"Origin": "http://testserver"}
+            ):
+                pass
 
-        with client.websocket_connect(
-            f"/api/ws/progress?token={admin_token}", headers={"Origin": "http://testserver"}
-        ) as ws_auth:
-            assert ws_auth is not None
+        # LAN_EXPOSED rejects invalid header token
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(
+                "/api/ws/progress",
+                headers={"Origin": "http://testserver", "X-Admin-Token": "wrong-admin-token"},
+            ):
+                pass
+
+        # LAN_EXPOSED accepts HttpOnly cookie session established via /api/auth/session
+        r_login = client.post("/api/auth/session", json={"token": admin_token})
+        assert r_login.status_code == 200
+        with client.websocket_connect("/api/ws/progress", headers={"Origin": "http://testserver"}) as ws_cookie:
+            assert ws_cookie is not None
+
+        # Logout revokes session server-side so WebSocket and HTTP cannot replay old cookie
+        saved_cookie = client.cookies.get(ADMIN_SESSION_COOKIE)
+        assert saved_cookie
+        assert client.post("/api/auth/logout").status_code == 200
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(
+                "/api/ws/progress",
+                headers={"Origin": "http://testserver", "Cookie": f"{ADMIN_SESSION_COOKIE}={saved_cookie}"},
+            ):
+                pass
+
+        # Expired session cookie rejected on WebSocket in LAN_EXPOSED mode
+        import time
+
+        mgr = get_token_manager()
+        monkeypatch.setattr(time, "time", lambda: 1_700_000_000.0)
+        expired_cookie = mgr.sign_session(ttl_seconds=60)
+        monkeypatch.setattr(time, "time", lambda: 1_700_000_120.0)
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(
+                "/api/ws/progress",
+                headers={"Origin": "http://testserver", "Cookie": f"{ADMIN_SESSION_COOKIE}={expired_cookie}"},
+            ):
+                pass
+
+
+def test_is_same_origin_comprehensive_matrix_and_trusted_proxies(tmp_path: Path, admin_token: str):
+    # 1. Exact same origin + port
+    assert is_same_origin({"host": "127.0.0.1:8000", "origin": "http://127.0.0.1:8000"}, request_scheme="http") is True
+    # Default port normalization
+    assert is_same_origin({"host": "example.com", "origin": "http://example.com:80"}, request_scheme="http") is True
+    assert is_same_origin({"host": "example.com:443", "origin": "https://example.com"}, request_scheme="https") is True
+
+    # 2. Different host / port / scheme -> blocked
+    assert (
+        is_same_origin({"host": "127.0.0.1:8000", "origin": "http://evil.example:8000"}, request_scheme="http") is False
+    )
+    assert is_same_origin({"host": "127.0.0.1:8000", "origin": "http://127.0.0.1:8001"}, request_scheme="http") is False
+    assert (
+        is_same_origin({"host": "127.0.0.1:8000", "origin": "https://127.0.0.1:8000"}, request_scheme="http") is False
+    )
+
+    # 3. Malformed Origin / Origin: null / userinfo / path in Origin -> blocked (never falls back to Referer!)
+    for bad_hdrs in (
+        {"host": "127.0.0.1:8000", "origin": "null"},
+        {"host": "127.0.0.1:8000", "origin": ""},
+        {"host": "127.0.0.1:8000", "origin": "javascript:alert(1)"},
+        {"host": "127.0.0.1:8000", "origin": "http://user@127.0.0.1:8000"},
+        {"host": "127.0.0.1:8000", "origin": "http://127.0.0.1:8000/extra-path"},
+        {"host": "127.0.0.1:8000", "origin": "http://evil.com", "referer": "http://127.0.0.1:8000/app"},
+    ):
+        assert is_same_origin(bad_hdrs, request_scheme="http") is False
+
+    # 4. Referer fallback when Origin is absent
+    assert (
+        is_same_origin(
+            {"host": "127.0.0.1:8000", "referer": "http://127.0.0.1:8000/playlists"},
+            request_scheme="http",
+        )
+        is True
+    )
+    assert (
+        is_same_origin(
+            {"host": "127.0.0.1:8000", "referer": "http://127.0.0.1:9999/playlists"},
+            request_scheme="http",
+        )
+        is False
+    )
+    assert (
+        is_same_origin(
+            {"host": "127.0.0.1:8000", "referer": "not-a-valid-url"},
+            request_scheme="http",
+        )
+        is False
+    )
+
+    # 5. Missing Origin/Referer preserves non-browser compat; conflicting duplicate Origin fails closed
+    assert is_same_origin({"host": "127.0.0.1:8000"}, request_scheme="http") is True
+    assert (
+        is_same_origin(
+            [
+                (b"host", b"127.0.0.1:8000"),
+                (b"origin", b"http://127.0.0.1:8000"),
+                (b"origin", b"https://evil.example"),
+            ],
+            request_scheme="http",
+        )
+        is False
+    )
+
+    # 6. Untrusted client cannot spoof X-Forwarded-Host / X-Forwarded-Proto; trusted proxy can
+    untrusted_hdrs = {
+        "host": "127.0.0.1:8000",
+        "origin": "https://app.omni.local",
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "app.omni.local",
+    }
+    assert is_same_origin(untrusted_hdrs, request_scheme="http", client_host="10.0.0.5", trusted_proxies=[]) is False
+    import ipaddress
+
+    assert (
+        is_same_origin(
+            untrusted_hdrs,
+            request_scheme="http",
+            client_host="10.0.0.5",
+            trusted_proxies=[ipaddress.ip_network("10.0.0.0/8")],
+        )
+        is True
+    )
+
+    # 7. Endpoint integration: /api/auth/session, cookie mutation, and /api/auth/logout reject port/scheme mismatch
+    db_file = tmp_path / "origin_test.db"
+    eng = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(eng)
+    fastapi_app.dependency_overrides[get_session] = lambda: Session(eng)
+    try:
+        with TestClient(fastapi_app) as client:
+            assert (
+                client.post(
+                    "/api/auth/session",
+                    json={"token": admin_token},
+                    headers={"Origin": "http://testserver:9999"},
+                ).status_code
+                == 403
+            )
+            assert (
+                client.post(
+                    "/api/auth/session",
+                    json={"token": admin_token},
+                    headers={"Origin": "https://testserver"},
+                ).status_code
+                == 403
+            )
+
+            login_ok = client.post(
+                "/api/auth/session",
+                json={"token": admin_token},
+                headers={"Origin": "http://testserver"},
+            )
+            assert login_ok.status_code == 200
+            csrf_tok = login_ok.json()["csrf_token"]
+
+            assert (
+                client.post(
+                    "/api/playlists",
+                    json={"name": "Bad Port"},
+                    headers={CSRF_HEADER: csrf_tok, "Origin": "http://testserver:8080"},
+                ).status_code
+                == 403
+            )
+            assert (
+                client.post(
+                    "/api/auth/logout",
+                    headers={"Origin": "https://testserver"},
+                ).status_code
+                == 403
+            )
+            assert (
+                client.post(
+                    "/api/playlists",
+                    json={"name": "Good Origin"},
+                    headers={CSRF_HEADER: csrf_tok, "Origin": "http://testserver"},
+                ).status_code
+                == 200
+            )
+
+            # Logout ignores forged cookies (no unbounded cache growth) and revokes valid session cookie
+            captured_session_cookie = client.cookies.get(ADMIN_SESSION_COOKIE)
+            assert captured_session_cookie
+            with TestClient(fastapi_app) as unauth_client:
+                unauth_client.cookies.set(ADMIN_SESSION_COOKIE, "forged.invalid.cookie")
+                revoked_before = len(_REVOKED_SESSIONS)
+                assert (
+                    unauth_client.post(
+                        "/api/auth/logout",
+                        headers={"Origin": "http://testserver"},
+                    ).status_code
+                    == 200
+                )
+                assert len(_REVOKED_SESSIONS) == revoked_before
+
+            assert (
+                client.post(
+                    "/api/auth/logout",
+                    headers={"Origin": "http://testserver"},
+                ).status_code
+                == 200
+            )
+            # Replaying revoked session cookie after logout is rejected (401)
+            with TestClient(fastapi_app) as replay_client:
+                replay_client.cookies.set(ADMIN_SESSION_COOKIE, captured_session_cookie)
+                replay_client.cookies.set(CSRF_COOKIE, csrf_tok)
+                assert (
+                    replay_client.post(
+                        "/api/playlists",
+                        json={"name": "Replay After Logout"},
+                        headers={CSRF_HEADER: csrf_tok, "Origin": "http://testserver"},
+                    ).status_code
+                    == 401
+                )
+    finally:
+        fastapi_app.dependency_overrides.clear()
+        eng.dispose()
 
 
 def test_credentials_validation_masking_and_concurrent_atomic_writes(
@@ -277,6 +516,8 @@ def test_audio_streaming_blocks_traversal_arbitrary_files_symlinks_and_non_audio
             monkeypatch.setattr(Path, "is_symlink", lambda self: self.name == "link_out.wav")
             with pytest.raises(SecurityValidationError):
                 validate_authorized_audio_path(str(symlink_candidate), [media_root])
+        with pytest.raises(SecurityValidationError):
+            validate_authorized_audio_path(r"\\evil-host\share\secret.wav", [media_root])
     finally:
         fastapi_app.dependency_overrides.clear()
         eng.dispose()
@@ -299,6 +540,8 @@ def test_audio_streaming_blocks_traversal_arbitrary_files_symlinks_and_non_audio
         "https://printer.local/audio.wav",
         "http://2130706433/decimal-loopback",
         "http://0x7f000001/hex-loopback",
+        "http://127.1/short-loopback",
+        "http://0x7f.1/hex-short-loopback",
         "https://user:pass@example.com/audio.wav",
         "file:///etc/passwd",
         "http://metadata.google.internal/computeMetadata/v1/",

@@ -23,7 +23,6 @@ from app.engines.dj_intelligence import SequencerConfig
 from app.engines.download_studio import (
     DownloadStudioEngine,
     InvalidStateTransitionError,
-    transition_job_state,
 )
 from app.engines.exporter import PlaylistExporter
 from app.engines.playlist_manager import PlaylistManagerEngine
@@ -63,6 +62,9 @@ class EnqueueDownloadRequest(BaseModel):
     profile: str = "ORIGINAL"
     target_sample_rate_hz: int | None = None
     allow_downgrade_or_same: bool = False
+    source_item_id: str | None = None
+    estimated_cost_label: str | None = None
+    license_info: str | None = None
 
 
 class PlaylistCreateRequest(BaseModel):
@@ -222,7 +224,7 @@ async def enqueue_download_job(
     payload: EnqueueDownloadRequest,
     session: Session = Depends(get_session),
 ):
-    """Create persistent DownloadJob and launch background acquisition/conversion pipeline."""
+    """Create persistent DownloadJob with centralized commercial/review gating and launch if QUEUED."""
     job = download_studio.enqueue_job(
         session=session,
         track_id=payload.track_id,
@@ -230,6 +232,12 @@ async def enqueue_download_job(
         profile=payload.profile,
         target_sample_rate_hz=payload.target_sample_rate_hz,
         allow_downgrade_or_same=payload.allow_downgrade_or_same,
+        source_item_id=payload.source_item_id,
+        acquisition_mode="manual",
+        requires_approval=False,
+        approved_by_user=False,
+        estimated_cost_label=payload.estimated_cost_label,
+        license_info=payload.license_info,
     )
     if job.status == "QUEUED" and job.id is not None:
         download_studio.start_job_background(job.id, lambda: Session(engine))
@@ -271,34 +279,28 @@ def pause_download_job(job_id: int, session: Session = Depends(get_session)):
 
 
 @router.post("/downloads/jobs/{job_id}/resume", dependencies=[Depends(require_admin)])
-def resume_download_job(job_id: int, session: Session = Depends(get_session)):
-    job = download_studio.resume_job(job_id, session)
+async def resume_download_job(job_id: int, session: Session = Depends(get_session)):
+    try:
+        job = download_studio.resume_job(job_id, session)
+    except InvalidStateTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not job:
         raise HTTPException(status_code=404, detail="Download job not found")
+    if job.status == "QUEUED" and job.id is not None:
+        download_studio.start_job_background(job.id, lambda: Session(engine))
     return job
 
 
 @router.post("/downloads/jobs/{job_id}/retry", dependencies=[Depends(require_admin)])
 async def retry_download_job(job_id: int, session: Session = Depends(get_session)):
-    job = session.get(DownloadJob, job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Download job not found")
-    if job.status in ("AWAITING_APPROVAL", "COMPLETED"):
-        raise HTTPException(
-            status_code=409,
-            detail=f"Retry não permitido no estado '{job.status}'.",
-        )
     try:
-        transition_job_state(job, "QUEUED", "RETRY_QUEUED")
+        job = download_studio.prepare_retry(job_id, session)
     except InvalidStateTransitionError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    job.error_message = None
-    job.attempts = 0
-    job.progress = 0.0
-    session.add(job)
-    session.commit()
-    session.refresh(job)
-    download_studio.start_job_background(job.id, lambda: Session(engine))
+    if not job:
+        raise HTTPException(status_code=404, detail="Download job not found")
+    if job.status == "QUEUED" and job.id is not None:
+        download_studio.start_job_background(job.id, lambda: Session(engine))
     return job
 
 

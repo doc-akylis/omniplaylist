@@ -216,6 +216,10 @@ async def test_upgrade_engine_guards_and_download_studio_rollback(tmp_path: Path
         transition_job_state(j, "COMPLETED")
 
     # Stage 6 automatic rollback when post-replace analysis fails
+    monkeypatch.setenv("ALLOWED_MEDIA_DIRS", str(tmp_path))
+    from app.config import get_settings
+
+    get_settings.cache_clear()
     db_file = tmp_path / "rollback.db"
     eng = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
     SQLModel.metadata.create_all(eng)

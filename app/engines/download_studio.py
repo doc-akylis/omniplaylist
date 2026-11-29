@@ -4,13 +4,15 @@ import json
 import os
 import re
 import shutil
+import stat
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from sqlmodel import Session, select
@@ -18,12 +20,14 @@ from sqlmodel import Session, select
 from app.config import get_settings
 from app.core.models import AcquisitionRecord, AudioProvenance, DownloadJob, UnifiedTrack
 from app.core.security import (
+    ALLOWED_AUDIO_EXTENSIONS,
     MAX_DOWNLOAD_BYTES,
     SecurityValidationError,
     build_safe_async_client,
     compute_sha256,
     safe_join_path,
     validate_audio_magic_bytes,
+    validate_authorized_audio_path,
     validate_external_url,
 )
 from app.engines.audio_quality_intelligence import AudioQualityIntelligenceEngine
@@ -72,19 +76,220 @@ def compute_approval_fingerprint(
     declared_codec: str | None,
     declared_bitrate_kbps: int | None,
     track_id: int | None,
+    source_path: str | None = None,
+    license_info: str | None = None,
+    profile: str | None = None,
+    target_sample_rate_hz: int | None = None,
 ) -> str:
     """Compute a stable SHA-256 fingerprint binding commercial approval to exact terms."""
     payload = {
         "provider": (provider or "").strip().lower(),
         "source_item_id": source_item_id or "",
         "source_url": source_url or "",
+        "source_path": source_path or "",
         "estimated_cost_label": estimated_cost_label or "",
+        "license_info": license_info or "",
+        "profile": (profile or "").strip().upper(),
+        "target_sample_rate_hz": target_sample_rate_hz,
         "declared_codec": (declared_codec or "").strip().lower(),
         "declared_bitrate_kbps": declared_bitrate_kbps,
         "track_id": track_id,
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+_COMMERCIAL_PROVIDER_ALIASES: frozenset[str] = frozenset(
+    {
+        "qobuz",
+        "qobuz_partner",
+        "sevendigital",
+        "7digital",
+        "rights_foundry",
+        "tidal",
+        "commercial",
+        "beatport",
+    }
+)
+_COMMERCIAL_URL_DOMAINS: tuple[str, ...] = (
+    "qobuz.com",
+    "7digital.com",
+    "tidal.com",
+    "beatport.com",
+    "rightsfoundry.com",
+    "junodownload.com",
+)
+_LOCAL_PROVIDER_IDS: frozenset[str] = frozenset({"local_conversion", "local_file", "local"})
+_PROVIDER_CATEGORY_CACHE: dict[str, str] | None = None
+
+
+def _get_provider_category_map() -> dict[str, str]:
+    """Lazily resolve registered adapter categories without introducing circular imports."""
+    global _PROVIDER_CATEGORY_CACHE
+    if _PROVIDER_CATEGORY_CACHE is not None:
+        return _PROVIDER_CATEGORY_CACHE
+    try:
+        from app.sources.registry import MusicSourceRegistry
+
+        reg = MusicSourceRegistry()
+        _PROVIDER_CATEGORY_CACHE = {
+            ad.provider_id.lower(): ad.capabilities().category.value for ad in reg.all_adapters()
+        }
+    except Exception:
+        _PROVIDER_CATEGORY_CACHE = {}
+    return _PROVIDER_CATEGORY_CACHE
+
+
+@dataclass(frozen=True)
+class CommercialPolicyDecision:
+    """Centralized authorization classification for download/conversion jobs."""
+
+    classification: (
+        str  # FREE_AUTHORIZED | LOCAL_CONVERSION | COMMERCIAL_REQUIRES_APPROVAL | UNCLASSIFIED_REVIEW_REQUIRED
+    )
+    requires_approval: bool
+    reason: str
+
+
+def classify_acquisition_policy(
+    provider: str | None,
+    source_url: str | None = None,
+    local_source_path: str | None = None,
+    estimated_cost_label: str | None = None,
+    explicit_requires_approval: bool = False,
+    verified_source: bool = True,
+) -> CommercialPolicyDecision:
+    """Centralize commercial and review-gating classification across all acquisition paths."""
+    prov_norm = (provider or "").strip().lower()
+    has_cost = bool((estimated_cost_label or "").strip())
+    url_host = (urlparse((source_url or "").strip()).hostname or "").strip().lower().rstrip(".") if source_url else ""
+    is_commercial_domain = any(url_host == dom or url_host.endswith(f".{dom}") for dom in _COMMERCIAL_URL_DOMAINS)
+
+    cat_map = _get_provider_category_map()
+    reg_category = cat_map.get(prov_norm)
+
+    if (
+        explicit_requires_approval
+        or has_cost
+        or prov_norm in _COMMERCIAL_PROVIDER_ALIASES
+        or is_commercial_domain
+        or reg_category == "COMMERCIAL_DELIVERY"
+    ):
+        cost_detail = f" ({estimated_cost_label})" if has_cost else ""
+        return CommercialPolicyDecision(
+            classification="COMMERCIAL_REQUIRES_APPROVAL",
+            requires_approval=True,
+            reason=f"Fonte comercial '{prov_norm or 'unknown'}'{cost_detail} exige aprovação explícita do usuário.",
+        )
+
+    if local_source_path and not source_url and prov_norm in (*_LOCAL_PROVIDER_IDS, "authorized_url", ""):
+        return CommercialPolicyDecision(
+            classification="LOCAL_CONVERSION",
+            requires_approval=False,
+            reason="Conversão/processamento de arquivo local autorizado.",
+        )
+
+    if reg_category == "AUTHORIZED_DOWNLOAD" and verified_source:
+        return CommercialPolicyDecision(
+            classification="FREE_AUTHORIZED",
+            requires_approval=False,
+            reason=f"Provedor autorizado gratuito registrado ('{prov_norm}').",
+        )
+
+    if prov_norm == "authorized_url" and source_url and verified_source:
+        return CommercialPolicyDecision(
+            classification="FREE_AUTHORIZED",
+            requires_approval=False,
+            reason="URL direta explicitamente submetida como fonte autorizada.",
+        )
+
+    return CommercialPolicyDecision(
+        classification="UNCLASSIFIED_REVIEW_REQUIRED",
+        requires_approval=True,
+        reason=(
+            f"Origem '{prov_norm or 'desconhecida'}' sem classificação comercial/gratuita confiável; "
+            "execução automática bloqueada para revisão explícita."
+        ),
+    )
+
+
+def verify_job_approval_integrity(job: DownloadJob) -> tuple[bool, str]:
+    """Verify commercial approval fingerprint matches current DownloadJob terms (fail-closed)."""
+    if not job.approval_fingerprint or not job.approved_conditions_json:
+        return False, f"Fingerprint ou condições comerciais ausentes no job #{job.id}; aprovação bloqueada."
+    try:
+        conds = json.loads(job.approved_conditions_json)
+    except Exception:
+        return False, f"Condições comerciais corrompidas no job #{job.id}."
+    if not isinstance(conds, dict):
+        return False, f"Formato inválido de condições comerciais no job #{job.id}."
+
+    live_fp = compute_approval_fingerprint(
+        provider=job.provider,
+        source_item_id=job.source_item_id,
+        source_url=job.source_url,
+        estimated_cost_label=job.estimated_cost_label,
+        declared_codec=conds.get("declared_codec"),
+        declared_bitrate_kbps=conds.get("declared_bitrate_kbps"),
+        track_id=job.track_id,
+        source_path=job.source_path,
+        license_info=job.license_info,
+        profile=job.profile,
+        target_sample_rate_hz=job.target_sample_rate_hz,
+    )
+    if live_fp != job.approval_fingerprint:
+        return False, f"Condições comerciais do job #{job.id} foram alteradas após criação; aprovação bloqueada."
+    return True, "ok"
+
+
+def _copy_local_audio_safely(
+    resolved_src: Path,
+    dest: Path,
+    max_bytes: int,
+    cancel_event: asyncio.Event,
+) -> int:
+    """Copy a validated regular local audio file safely while limiting size and minimizing TOCTOU risk."""
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(resolved_src), flags)
+    copied = 0
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SecurityValidationError("O caminho informado não é um arquivo regular.")
+        if st.st_size <= 0:
+            raise SecurityValidationError("Arquivo de origem local está vazio.")
+        if st.st_size > max_bytes:
+            max_mb = max(1, max_bytes // (1024 * 1024))
+            raise SecurityValidationError(f"Arquivo de origem local excede o limite de segurança ({max_mb} MB).")
+
+        with os.fdopen(fd, "rb") as src_fh:
+            fd = -1  # Ownership transferred to FileIO
+            with open(dest, "wb") as dst_fh:
+                while True:
+                    if cancel_event.is_set():
+                        raise RuntimeError("Job cancelado pelo usuário.")
+                    chunk = src_fh.read(65536)
+                    if not chunk:
+                        break
+                    copied += len(chunk)
+                    if copied > max_bytes:
+                        max_mb = max(1, max_bytes // (1024 * 1024))
+                        raise SecurityValidationError(
+                            f"Arquivo de origem local excedeu o limite máximo durante cópia ({max_mb} MB)."
+                        )
+                    dst_fh.write(chunk)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    ok_magic, detail = validate_audio_magic_bytes(dest)
+    if not ok_magic:
+        dest.unlink(missing_ok=True)
+        raise SecurityValidationError(f"Conteúdo do arquivo copiado falhou na validação de áudio: {detail}")
+    return copied
 
 
 class BaseAcquisitionProvider(ABC):
@@ -110,9 +315,17 @@ class AuthorizedSourceProvider(BaseAcquisitionProvider):
 
     provider_name: str = "authorized_url"
 
-    def __init__(self, transport: httpx.AsyncBaseTransport | None = None, timeout: float = 60.0):
+    def __init__(
+        self,
+        transport: httpx.AsyncBaseTransport | None = None,
+        timeout: float = 60.0,
+        max_local_bytes: int = MAX_DOWNLOAD_BYTES,
+        allowed_media_dirs: list[Path] | None = None,
+    ):
         self._transport = transport
         self.timeout = timeout
+        self.max_local_bytes = max_local_bytes
+        self._allowed_media_dirs = allowed_media_dirs
 
     async def acquire(
         self,
@@ -124,23 +337,49 @@ class AuthorizedSourceProvider(BaseAcquisitionProvider):
     ) -> tuple[Path | None, str | None]:
         temp_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Local file source staging (for profile conversions or verified local upgrades)
-        if job.source_path:
-            src = Path(job.source_path)
-            if not src.exists():
-                return None, f"Arquivo de origem local não encontrado: {src}"
-            size = src.stat().st_size
-            dest = temp_dir / f"job_{job.id}_src{src.suffix}"
-            await asyncio.to_thread(shutil.copy2, src, dest)
-            progress_cb(0.45, None, 0.0, size)
-            return dest, None
-
-        # 2. Authorized HTTP/HTTPS source URL
+        # Enforce approval gate universally before either local staging or HTTP download
         if job.requires_approval and not job.approved_by_user:
             return (
                 None,
                 "Aquisição comercial bloqueada: aprovação explícita do usuário obrigatória antes do download.",
             )
+
+        # 1. Local file source staging (strict media path containment, symlink, size, and magic-byte validation)
+        if job.source_path:
+            allowed_dirs = (
+                self._allowed_media_dirs
+                if self._allowed_media_dirs is not None
+                else get_settings().authorized_media_dirs()
+            )
+            try:
+                resolved_src, _ = validate_authorized_audio_path(
+                    job.source_path,
+                    allowed_dirs,
+                    check_magic_bytes=True,
+                )
+            except FileNotFoundError:
+                return None, f"Arquivo de origem local não encontrado: {job.source_path}"
+            except SecurityValidationError as sec_err:
+                return None, f"Arquivo de origem local rejeitado pela política de segurança: {sec_err}"
+
+            try:
+                dest = safe_join_path(temp_dir, f"job_{job.id}_src{resolved_src.suffix.lower()}")
+                copied = await asyncio.to_thread(
+                    _copy_local_audio_safely,
+                    resolved_src,
+                    dest,
+                    self.max_local_bytes,
+                    cancel_event,
+                )
+            except SecurityValidationError as sec_err:
+                return None, f"Arquivo de origem local rejeitado pela política de segurança: {sec_err}"
+            except Exception as exc:
+                return None, f"Falha no staging local seguro: {exc}"
+
+            progress_cb(0.45, None, 0.0, copied)
+            return dest, None
+
+        # 2. Authorized HTTP/HTTPS source URL
 
         url = (job.source_url or "").strip()
         if not url:
@@ -155,9 +394,8 @@ class AuthorizedSourceProvider(BaseAcquisitionProvider):
         except SecurityValidationError as sec_err:
             return None, f"URL rejeitada pela política de segurança: {sec_err}"
 
-        ext = Path(current_url.split("?")[0]).suffix.lower() or ".audio"
-        if len(ext) > 6 or not ext.startswith("."):
-            ext = ".audio"
+        raw_ext = Path(current_url.split("?")[0]).suffix.lower()
+        ext = raw_ext if raw_ext in ALLOWED_AUDIO_EXTENSIONS else ".audio"
         try:
             dest = safe_join_path(temp_dir, f"job_{job.id}_dl{ext}")
         except SecurityValidationError as sec_err:
@@ -202,6 +440,7 @@ class AuthorizedSourceProvider(BaseAcquisitionProvider):
 
                         downloaded = 0
                         started = time.monotonic()
+                        early_abort_msg: str | None = None
 
                         with open(dest, "wb") as f:
                             async for chunk in resp.aiter_bytes(chunk_size=32768):
@@ -210,22 +449,24 @@ class AuthorizedSourceProvider(BaseAcquisitionProvider):
                                         break
                                     await asyncio.sleep(0.15)
                                 if cancel_event.is_set():
-                                    return None, "Download cancelado pelo usuário."
+                                    early_abort_msg = "Download cancelado pelo usuário."
+                                    break
                                 if not chunk:
                                     continue
                                 downloaded += len(chunk)
                                 if downloaded > MAX_DOWNLOAD_BYTES:
                                     max_mb = MAX_DOWNLOAD_BYTES // (1024 * 1024)
-                                    return (
-                                        None,
-                                        f"Download abortado: excedeu limite máximo de {max_mb} MB.",
-                                    )
+                                    early_abort_msg = f"Download abortado: excedeu limite máximo de {max_mb} MB."
+                                    break
                                 f.write(chunk)
                                 elapsed = max(0.001, time.monotonic() - started)
                                 speed = downloaded / elapsed
                                 eta = ((total_bytes - downloaded) / speed) if (total_bytes and speed > 0) else None
                                 pct = min(0.55, (downloaded / total_bytes) * 0.55) if total_bytes else 0.30
                                 progress_cb(pct, speed, eta, total_bytes)
+                        if early_abort_msg is not None:
+                            dest.unlink(missing_ok=True)
+                            return None, early_abort_msg
                         break
 
             if not dest.exists() or dest.stat().st_size == 0:
@@ -366,14 +607,35 @@ class DownloadStudioEngine:
             existing_provenance=prov,
         )
 
-        initial_status = "AWAITING_APPROVAL" if (requires_approval and not approved_by_user) else "QUEUED"
+        policy = classify_acquisition_policy(
+            provider=candidate.provider,
+            source_url=candidate.source_url,
+            local_source_path=candidate.local_source_path,
+            estimated_cost_label=estimated_cost_label,
+            explicit_requires_approval=requires_approval,
+            verified_source=candidate.verified_source,
+        )
+        effective_requires_approval = bool(requires_approval or policy.requires_approval)
+        if effective_requires_approval and not approved_by_user:
+            initial_status = "AWAITING_APPROVAL"
+            initial_stage = (
+                "REVIEW_REQUIRED" if policy.classification == "UNCLASSIFIED_REVIEW_REQUIRED" else "AWAITING_APPROVAL"
+            )
+        else:
+            initial_status = "QUEUED"
+            initial_stage = "QUEUED"
+
         approval_fp = compute_approval_fingerprint(
             provider=candidate.provider,
             source_item_id=source_item_id,
             source_url=candidate.source_url,
+            source_path=candidate.local_source_path,
             estimated_cost_label=estimated_cost_label,
+            license_info=license_info,
             declared_codec=candidate.codec,
             declared_bitrate_kbps=candidate.bitrate_kbps,
+            profile=profile.upper(),
+            target_sample_rate_hz=target_sample_rate_hz,
             track_id=track_id,
         )
         approved_conditions = json.dumps(
@@ -381,9 +643,13 @@ class DownloadStudioEngine:
                 "provider": candidate.provider,
                 "source_item_id": source_item_id,
                 "source_url": candidate.source_url,
+                "source_path": candidate.local_source_path,
                 "estimated_cost_label": estimated_cost_label,
+                "license_info": license_info,
                 "declared_codec": candidate.codec,
                 "declared_bitrate_kbps": candidate.bitrate_kbps,
+                "profile": profile.upper(),
+                "target_sample_rate_hz": target_sample_rate_hz,
                 "track_id": track_id,
             },
             sort_keys=True,
@@ -397,7 +663,7 @@ class DownloadStudioEngine:
             source_label=f"{candidate.artist} - {candidate.title}",
             source_item_id=source_item_id,
             acquisition_mode=acquisition_mode,
-            requires_approval=requires_approval,
+            requires_approval=effective_requires_approval,
             approved_by_user=approved_by_user,
             approved_at=datetime.now(UTC) if approved_by_user else None,
             approval_fingerprint=approval_fp,
@@ -407,17 +673,14 @@ class DownloadStudioEngine:
             status=initial_status,
             profile=profile.upper(),
             target_sample_rate_hz=target_sample_rate_hz,
-            current_stage=initial_status,
+            current_stage=initial_stage,
             max_attempts=max_attempts,
             upgrade_decision=eval_res.decision,
             upgrade_reason=eval_res.reason,
         )
         self._append_log(job, f"UpgradeEngine: {eval_res.decision} — {eval_res.reason}")
         if initial_status == "AWAITING_APPROVAL":
-            self._append_log(
-                job,
-                f"Aguardando aprovação explícita do usuário para entrega comercial ({estimated_cost_label or 'paga'}).",
-            )
+            self._append_log(job, f"Política de autorização ({policy.classification}): {policy.reason}")
         for w in eval_res.warnings:
             self._append_log(job, f"Aviso: {w}")
 
@@ -433,7 +696,14 @@ class DownloadStudioEngine:
         return job
 
     def start_job_background(self, job_id: int, session_factory: Callable[[], Session]) -> asyncio.Task[Any]:
-        """Schedule job execution as a background asyncio.Task."""
+        """Schedule job execution as a background asyncio.Task (single-flight per job)."""
+        existing = self._running_tasks.get(job_id)
+        if existing and not existing.done():
+            return existing
+        if cancel_ev := self._cancel_events.get(job_id):
+            cancel_ev.clear()
+        if pause_ev := self._pause_events.get(job_id):
+            pause_ev.clear()
         task = asyncio.create_task(self.run_job(job_id, session_factory))
         self._running_tasks[job_id] = task
         return task
@@ -459,11 +729,9 @@ class DownloadStudioEngine:
         return job
 
     def pause_job(self, job_id: int, session: Session) -> DownloadJob | None:
-        ev = self._pause_events.get(job_id)
-        if ev:
-            ev.set()
         job = session.get(DownloadJob, job_id)
         if job and job.status in ("QUEUED", "DOWNLOADING"):
+            self._pause_events.setdefault(job_id, asyncio.Event()).set()
             transition_job_state(job, "PAUSED", "PAUSED")
             self._append_log(job, "Job pausado.")
             session.add(job)
@@ -471,36 +739,145 @@ class DownloadStudioEngine:
             session.refresh(job)
         return job
 
+    def _enforce_job_approval_policy(self, job: DownloadJob) -> tuple[bool, str]:
+        """Re-evaluate centralized commercial/review policy and approval fingerprint for an existing job."""
+        policy = classify_acquisition_policy(
+            provider=job.provider,
+            source_url=job.source_url,
+            local_source_path=job.source_path,
+            estimated_cost_label=job.estimated_cost_label,
+            explicit_requires_approval=job.requires_approval,
+            verified_source=True,
+        )
+        must_approve = bool(job.requires_approval or policy.requires_approval)
+        if not must_approve:
+            return True, "ok"
+
+        job.requires_approval = True
+        if not job.approved_by_user:
+            return False, policy.reason
+        ok_fp, fp_reason = verify_job_approval_integrity(job)
+        if not ok_fp:
+            job.approved_by_user = False
+            return False, fp_reason
+        return True, "ok"
+
     def resume_job(self, job_id: int, session: Session) -> DownloadJob | None:
+        job = session.get(DownloadJob, job_id)
+        if not job:
+            return None
+
+        if job.current_stage == "BLOCKED_BY_UPGRADE_POLICY":
+            raise InvalidStateTransitionError(
+                f"Resume não permitido para DownloadJob #{job_id}: bloqueado pela política de upgrade."
+            )
+        if job.status in ("COMPLETED", "CANCELLED"):
+            raise InvalidStateTransitionError(
+                f"Resume não permitido no estado terminal '{job.status}' para DownloadJob #{job_id}."
+            )
+        if (job.status or "").upper() == "AWAITING_APPROVAL":
+            raise InvalidStateTransitionError(
+                f"Resume não permitido para DownloadJob #{job_id}: aguardando aprovação explícita."
+            )
+        if job.status != "PAUSED":
+            raise InvalidStateTransitionError(
+                f"Resume não permitido no estado '{job.status}' para DownloadJob #{job_id}."
+            )
+
+        ok_auth, reason = self._enforce_job_approval_policy(job)
+        if not ok_auth:
+            job.status = "AWAITING_APPROVAL"
+            job.current_stage = "AWAITING_APPROVAL"
+            self._append_log(job, f"Resume bloqueado pela política de autorização: {reason}")
+            session.add(job)
+            session.commit()
+            raise InvalidStateTransitionError(f"Resume não permitido para DownloadJob #{job_id}: {reason}")
+
         ev = self._pause_events.get(job_id)
         if ev:
             ev.clear()
-        job = session.get(DownloadJob, job_id)
-        if job and job.status == "PAUSED":
+        existing_task = self._running_tasks.get(job_id)
+        has_live_task = bool(existing_task and not existing_task.done())
+        if has_live_task:
             transition_job_state(job, "DOWNLOADING", "RESUMED")
-            self._append_log(job, "Job retomado.")
+        else:
+            transition_job_state(job, "QUEUED", "RESUME_QUEUED")
+        self._append_log(job, "Job retomado.")
+        session.add(job)
+        session.commit()
+        session.refresh(job)
+        return job
+
+    def prepare_retry(self, job_id: int, session: Session) -> DownloadJob | None:
+        """Validate centralized authorization & state transitions before re-queuing a job."""
+        job = session.get(DownloadJob, job_id)
+        if not job:
+            return None
+        if job.current_stage == "BLOCKED_BY_UPGRADE_POLICY":
+            raise InvalidStateTransitionError("Retry não permitido para job bloqueado pela política de upgrade.")
+        if job.status not in ("FAILED", "CANCELLED"):
+            raise InvalidStateTransitionError(f"Retry não permitido no estado '{job.status}'.")
+        existing = self._running_tasks.get(job_id)
+        if existing and not existing.done():
+            raise InvalidStateTransitionError(
+                f"Retry não permitido enquanto DownloadJob #{job_id} ainda está em execução."
+            )
+
+        ok_auth, reason = self._enforce_job_approval_policy(job)
+        if not ok_auth:
+            job.status = "AWAITING_APPROVAL"
+            job.current_stage = "AWAITING_APPROVAL"
+            self._append_log(job, f"Retry bloqueado pela política comercial/revisão: {reason}")
             session.add(job)
             session.commit()
-            session.refresh(job)
+            raise InvalidStateTransitionError(f"Retry bloqueado sem aprovação válida: {reason}")
+
+        if cancel_ev := self._cancel_events.get(job_id):
+            cancel_ev.clear()
+        if pause_ev := self._pause_events.get(job_id):
+            pause_ev.clear()
+        transition_job_state(job, "QUEUED", "RETRY_QUEUED")
+        job.error_message = None
+        job.attempts = 0
+        job.progress = 0.0
+        session.add(job)
+        session.commit()
+        session.refresh(job)
         return job
 
     async def run_job(self, job_id: int, session_factory: Callable[[], Session]) -> DownloadJob | None:
         """Execute full acquisition, validation, conversion, tagging, analysis, and atomic replacement pipeline."""
+        current_task = asyncio.current_task()
+        try:
+            return await self._run_job_locked(job_id, session_factory)
+        finally:
+            if current_task is not None and self._running_tasks.get(job_id) is current_task:
+                self._running_tasks.pop(job_id, None)
+                self._cancel_events.pop(job_id, None)
+                self._pause_events.pop(job_id, None)
+            elif job_id not in self._running_tasks:
+                self._cancel_events.pop(job_id, None)
+                self._pause_events.pop(job_id, None)
+
+    async def _run_job_locked(self, job_id: int, session_factory: Callable[[], Session]) -> DownloadJob | None:
         cancel_ev = self._cancel_events.setdefault(job_id, asyncio.Event())
         pause_ev = self._pause_events.setdefault(job_id, asyncio.Event())
 
         async with self._semaphore:
             with session_factory() as session:
                 job = session.get(DownloadJob, job_id)
-                if not job or job.status in ("CANCELLED", "COMPLETED", "AWAITING_APPROVAL"):
-                    return job
-                if job.requires_approval and not job.approved_by_user:
-                    job.status = "AWAITING_APPROVAL"
-                    job.current_stage = "AWAITING_APPROVAL"
-                    session.add(job)
-                    session.commit()
+                if not job or job.status in ("CANCELLED", "COMPLETED", "AWAITING_APPROVAL", "PAUSED"):
                     return job
                 if job.status == "FAILED" and job.current_stage == "BLOCKED_BY_UPGRADE_POLICY":
+                    return job
+                ok_auth, auth_reason = self._enforce_job_approval_policy(job)
+                if not ok_auth:
+                    job.status = "AWAITING_APPROVAL"
+                    job.current_stage = "AWAITING_APPROVAL"
+                    self._append_log(job, f"Execução bloqueada antes da etapa de aquisição: {auth_reason}")
+                    session.add(job)
+                    session.commit()
+                    session.refresh(job)
                     return job
 
                 job.started_at = datetime.now(UTC)
@@ -517,6 +894,7 @@ class DownloadStudioEngine:
                     old_local: Path | None = None
                     prev_track_local_path: str | None = None
                     track: UnifiedTrack | None = None
+                    initial_track_id: int | None = job.track_id
 
                     try:
                         if cancel_ev.is_set():
@@ -534,13 +912,17 @@ class DownloadStudioEngine:
                         await self._emit_progress(job)
 
                         def _on_dl_prog(
-                            pct: float, speed: float | None, eta: float | None, total_b: int | None
+                            pct: float,
+                            speed: float | None,
+                            eta: float | None,
+                            total_b: int | None,
+                            current_job: DownloadJob = job,
                         ) -> None:
-                            job.progress = round(pct, 3)
-                            job.speed_bps = speed
-                            job.eta_sec = eta
+                            current_job.progress = round(pct, 3)
+                            current_job.speed_bps = speed
+                            current_job.eta_sec = eta
                             if total_b:
-                                job.estimated_bytes = total_b
+                                current_job.estimated_bytes = total_b
 
                         staged_path, acq_err = await self.provider.acquire(
                             job, self.temp_dir, _on_dl_prog, cancel_ev, pause_ev
@@ -800,6 +1182,11 @@ class DownloadStudioEngine:
 
                     except Exception as exc:
                         err_text = str(exc)
+                        session.rollback()
+                        job = session.get(DownloadJob, job_id) or job
+                        job.attempts = attempt
+                        if initial_track_id is None and job.track_id is not None:
+                            job.track_id = None
                         self._append_log(job, f"Erro na tentativa {attempt}: {err_text}")
                         # Rollback destination file if Stage 6 failed after os.replace
                         if replaced_dest is not None:

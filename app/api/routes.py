@@ -32,6 +32,7 @@ from app.core.auth import (
     is_same_origin,
     require_admin,
     require_read_access,
+    resolve_effective_target_origin,
     verify_websocket_access,
 )
 from app.core.credentials import CredentialValidationError, persist_env_credentials
@@ -125,7 +126,8 @@ def get_security_status(request: Request):
 @router.post("/auth/session")
 def create_admin_session(payload: AdminSessionRequest, request: Request, response: Response):
     """Exchange a valid local admin token for an HttpOnly session + strict double-submit CSRF cookie."""
-    if not is_same_origin(request.headers):
+    client_host = request.client.host if request.client else None
+    if not is_same_origin(request.headers, request_scheme=request.url.scheme, client_host=client_host):
         raise HTTPException(status_code=403, detail="Origem da requisição não permitida.")
 
     mgr = get_token_manager()
@@ -134,7 +136,12 @@ def create_admin_session(payload: AdminSessionRequest, request: Request, respons
 
     session_val = mgr.sign_session(ttl_seconds=SESSION_TTL_SECONDS)
     csrf_val = secrets.token_urlsafe(24)
-    is_https = request.url.scheme == "https"
+    effective_target = resolve_effective_target_origin(
+        request.headers,
+        request_scheme=request.url.scheme,
+        client_host=client_host,
+    )
+    is_https = (effective_target[0] == "https") if effective_target else (request.url.scheme == "https")
 
     response.set_cookie(
         key=ADMIN_SESSION_COOKIE,
@@ -163,9 +170,11 @@ def create_admin_session(payload: AdminSessionRequest, request: Request, respons
 
 @router.post("/auth/logout")
 def logout_admin_session(request: Request, response: Response):
-    """Clear local admin session and CSRF cookies."""
-    if not is_same_origin(request.headers) and not is_request_admin_authenticated(request):
+    """Revoke active session cookie server-side and clear admin session and CSRF cookies."""
+    client_host = request.client.host if request.client else None
+    if not is_same_origin(request.headers, request_scheme=request.url.scheme, client_host=client_host):
         raise HTTPException(status_code=403, detail="Origem não permitida para logout.")
+    get_token_manager().revoke_session_cookie(request.cookies.get(ADMIN_SESSION_COOKIE))
     response.delete_cookie(key=ADMIN_SESSION_COOKIE, path="/")
     response.delete_cookie(key=CSRF_COOKIE, path="/")
     return {"authenticated": False}

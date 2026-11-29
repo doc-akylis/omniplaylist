@@ -108,13 +108,13 @@ def _extract_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Addr
 
 
 def _check_obfuscated_host(host: str) -> None:
-    """Reject decimal/hex/octal obfuscated IPv4 forms such as 2130706433 or 0x7f000001."""
+    """Reject decimal/hex/octal and shorthand obfuscated IPv4 forms (e.g., 2130706433, 127.1, 0x7f.1)."""
     if _OCTAL_OR_INT_IP_RE.match(host):
         raise SecurityValidationError(f"Hostname numérico/ofuscado bloqueado por anti-SSRF: '{host}'.")
     parts = host.split(".")
-    if len(parts) == 4 and all(re.match(r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)$", p, re.IGNORECASE) for p in parts):
-        if any(p.lower().startswith("0x") or (len(p) > 1 and p.startswith("0")) for p in parts):
-            raise SecurityValidationError(f"IP ofuscado bloqueado por anti-SSRF: '{host}'.")
+    if 1 <= len(parts) <= 4 and all(re.match(r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)$", p, re.IGNORECASE) for p in parts):
+        if len(parts) < 4 or any(p.lower().startswith("0x") or (len(p) > 1 and p.startswith("0")) for p in parts):
+            raise SecurityValidationError(f"IP ofuscado/abreviado bloqueado por anti-SSRF: '{host}'.")
 
 
 def resolve_and_validate_host(
@@ -435,10 +435,18 @@ def validate_authorized_audio_path(
         raise SecurityValidationError("Caminho de arquivo de áudio ausente.")
     if any(ord(c) < 32 or ord(c) == 127 for c in raw_path) or "\x00" in raw_path:
         raise SecurityValidationError("Caminho contém caracteres inválidos.")
+    if raw_path.startswith(("\\\\", "//")):
+        raise SecurityValidationError("Caminhos de rede UNC não são permitidos para mídia local.")
 
     raw_p = Path(raw_path)
     if has_traversal_segment(raw_path):
         raise SecurityValidationError("Path traversal ('..') bloqueado.")
+
+    resolved_bases = [Path(b).resolve() for b in allowed_dirs]
+    non_strict_resolved = raw_p.resolve(strict=False)
+    if not any(non_strict_resolved.is_relative_to(base_res) for base_res in resolved_bases):
+        raise SecurityValidationError("Acesso negado: caminho fora dos diretórios autorizados de mídia.")
+
     if raw_p.is_symlink():
         raise SecurityValidationError("Symlinks não são permitidos para streaming/análise de mídia.")
 
@@ -449,13 +457,7 @@ def validate_authorized_audio_path(
     if not resolved.is_file():
         raise SecurityValidationError("O caminho informado não é um arquivo regular.")
 
-    matched_base: Path | None = None
-    for base_dir in allowed_dirs:
-        base_resolved = Path(base_dir).resolve()
-        if resolved.is_relative_to(base_resolved):
-            matched_base = base_resolved
-            break
-
+    matched_base = next((base_res for base_res in resolved_bases if resolved.is_relative_to(base_res)), None)
     if matched_base is None:
         raise SecurityValidationError("Acesso negado: caminho fora dos diretórios autorizados de mídia.")
 

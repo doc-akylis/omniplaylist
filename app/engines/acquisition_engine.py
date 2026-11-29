@@ -12,8 +12,8 @@ from sqlmodel import Session, select
 from app.core.models import AcquisitionRecord, DownloadJob, UnifiedTrack
 from app.engines.download_studio import (
     DownloadStudioEngine,
-    compute_approval_fingerprint,
     transition_job_state,
+    verify_job_approval_integrity,
 )
 from app.engines.music_search_engine import MusicSearchEngine
 from app.engines.source_quality_comparator import (
@@ -337,7 +337,7 @@ class AcquisitionEngine:
             "accepted": job.status not in ("FAILED",),
             "status": job.status,
             "reason": reason,
-            "requires_approval": requires_approval,
+            "requires_approval": bool(job.requires_approval),
             "job": job.model_dump(mode="json"),
             "record": record.model_dump(mode="json"),
             "comparison": comparison.model_dump(mode="json"),
@@ -443,33 +443,14 @@ class AcquisitionEngine:
         if job.status != "AWAITING_APPROVAL":
             raise ValueError(f"Job #{job_id} não está aguardando aprovação (status atual: {job.status}).")
 
-        if (
-            expected_fingerprint is not None
-            and job.approval_fingerprint
-            and expected_fingerprint != job.approval_fingerprint
-        ):
+        if expected_fingerprint is not None and expected_fingerprint != (job.approval_fingerprint or ""):
             raise ValueError(
                 f"Fingerprint de aprovação divergente para DownloadJob #{job_id}; condições comerciais alteradas."
             )
 
-        if job.approval_fingerprint and job.approved_conditions_json:
-            try:
-                conds = json.loads(job.approved_conditions_json)
-            except Exception as exc:
-                raise ValueError(f"Condições comerciais corrompidas no job #{job_id}.") from exc
-            live_fp = compute_approval_fingerprint(
-                provider=job.provider,
-                source_item_id=job.source_item_id,
-                source_url=job.source_url,
-                estimated_cost_label=job.estimated_cost_label,
-                declared_codec=conds.get("declared_codec"),
-                declared_bitrate_kbps=conds.get("declared_bitrate_kbps"),
-                track_id=job.track_id,
-            )
-            if live_fp != job.approval_fingerprint:
-                raise ValueError(
-                    f"Condições comerciais do job #{job_id} foram alteradas após criação; aprovação bloqueada."
-                )
+        ok_integrity, integrity_reason = verify_job_approval_integrity(job)
+        if not ok_integrity:
+            raise ValueError(integrity_reason)
 
         now = datetime.now(UTC)
         job.approved_by_user = True
