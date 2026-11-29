@@ -6,7 +6,7 @@ import hashlib
 import ipaddress
 import re
 import socket
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -388,11 +388,18 @@ async def safe_async_get(
     raise SecurityValidationError("Número máximo de redirecionamentos HTTP excedido.")
 
 
+def has_traversal_segment(raw_path: str) -> bool:
+    """Detect '..' path traversal segments across both POSIX ('/') and Windows ('\\') separators."""
+    normalized = raw_path.replace("\\", "/")
+    return ".." in PurePosixPath(normalized).parts or ".." in Path(raw_path).parts
+
+
 def safe_join_path(base_dir: Path, filename: str) -> Path:
     """Sanitize filename and ensure resolved path stays strictly inside base_dir."""
-    if not filename or ".." in Path(filename).parts:
+    if not filename or has_traversal_segment(filename):
         raise SecurityValidationError(f"Caminho inválido detectado (path traversal): '{filename}'.")
-    clean_name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", Path(filename).name).strip()
+    leaf_name = PurePosixPath(filename.replace("\\", "/")).name
+    clean_name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", leaf_name).strip()
     if not clean_name or clean_name in (".", ".."):
         raise SecurityValidationError("Nome de arquivo vazio após sanitização.")
     base_resolved = base_dir.resolve()
@@ -430,7 +437,7 @@ def validate_authorized_audio_path(
         raise SecurityValidationError("Caminho contém caracteres inválidos.")
 
     raw_p = Path(raw_path)
-    if ".." in raw_p.parts:
+    if has_traversal_segment(raw_path):
         raise SecurityValidationError("Path traversal ('..') bloqueado.")
     if raw_p.is_symlink():
         raise SecurityValidationError("Symlinks não são permitidos para streaming/análise de mídia.")
@@ -476,7 +483,7 @@ def validate_authorized_output_dir(raw_dir: str | None, default_dir: Path, allow
         return out
 
     raw_p = Path(raw_dir)
-    if ".." in raw_p.parts:
+    if has_traversal_segment(raw_dir):
         raise SecurityValidationError("Path traversal ('..') bloqueado no diretório de saída.")
     if raw_p.is_symlink():
         raise SecurityValidationError("Symlink bloqueado como diretório de saída.")

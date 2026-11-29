@@ -16,7 +16,7 @@ from app.core.models import (
     Playlist,
     UnifiedTrack,
 )
-from app.core.security import SecurityValidationError, validate_authorized_audio_path
+from app.core.security import SecurityValidationError, has_traversal_segment, validate_authorized_audio_path
 from app.engines.audio_quality_intelligence import AudioQualityIntelligenceEngine
 from app.engines.conversion_engine import AUDIO_PROFILES
 from app.engines.dj_intelligence import SequencerConfig
@@ -126,7 +126,9 @@ async def analyze_track_quality(track_id: int, force: bool = False, session: Ses
             validate_authorized_audio_path(track.local_path, allowed_dirs, check_magic_bytes=False)
         except FileNotFoundError as exc:
             raw_p = Path(track.local_path)
-            if ".." in raw_p.parts or not any(raw_p.resolve().is_relative_to(b.resolve()) for b in allowed_dirs):
+            if has_traversal_segment(track.local_path) or not any(
+                raw_p.resolve().is_relative_to(b.resolve()) for b in allowed_dirs
+            ):
                 raise HTTPException(
                     status_code=403, detail="Caminho de mídia fora dos diretórios autorizados."
                 ) from exc
