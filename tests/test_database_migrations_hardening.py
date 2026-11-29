@@ -10,6 +10,7 @@ from app.core.database import (
     MigrationError,
     get_schema_version,
     init_db,
+    migrate_db,
     validate_schema,
 )
 from app.core.models import Playlist, UnifiedTrack
@@ -47,15 +48,21 @@ def test_migrate_legacy_v20_database_to_latest_with_backup(tmp_path: Path):
         assert get_schema_version(eng) == 0
         summary = init_db(eng)
         assert summary["version"] == LATEST_SCHEMA_VERSION
-        assert set(summary["applied"]) == {1, 2, 3, 4}
+        assert set(summary["applied"]) == set(range(1, LATEST_SCHEMA_VERSION + 1))
 
         validation = validate_schema(eng)
         assert validation["ok"] is True
         assert validation["version"] == LATEST_SCHEMA_VERSION
 
         # Verify pre-migration backup was created
-        pre_bks = list((tmp_path / "backups").rglob("*v0_to_v4*"))
+        pre_bks = list((tmp_path / "backups").rglob(f"*v0_to_v{LATEST_SCHEMA_VERSION}*"))
         assert len(pre_bks) >= 1
+
+        with eng.connect() as conn:
+            tables = {
+                r[0] for r in conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            assert "revokedsession" in tables
 
         # Verify existing rows survived intact
         with Session(eng) as s:
@@ -119,3 +126,33 @@ def test_corrupted_db_fails_loudly_on_migration(tmp_path: Path):
             init_db(eng)
     finally:
         eng.dispose()
+
+
+def test_direct_v4_to_v5_migrate_db_and_single_index(tmp_path: Path):
+    """Upgrading a v4 DB via migrate_db() directly creates revokedsession with a single expires_at index."""
+    db_v4 = tmp_path / "v4_only.db"
+    eng_seed = create_engine(f"sqlite:///{db_v4}", connect_args={"check_same_thread": False})
+    init_db(eng_seed)
+    eng_seed.dispose()
+
+    # Roll back to v4 state manually to exercise the standalone v4 -> v5 migrate_db() path
+    with sqlite3.connect(str(db_v4)) as conn:
+        conn.execute("DROP TABLE revokedsession")
+        conn.execute("DELETE FROM schema_migrations WHERE version >= 5")
+        conn.execute("PRAGMA user_version = 4")
+        conn.commit()
+
+    eng_mig = create_engine(f"sqlite:///{db_v4}", connect_args={"check_same_thread": False})
+    try:
+        res = migrate_db(eng_mig)
+        assert res["version"] == LATEST_SCHEMA_VERSION
+        assert res["applied"] == [5]
+        res_again = init_db(eng_mig)
+        assert res_again["applied"] == []
+
+        with eng_mig.connect() as conn:
+            indexes = conn.exec_driver_sql("PRAGMA index_list('revokedsession')").fetchall()
+            non_pk = [r[1] for r in indexes if str(r[3]) != "pk"]
+            assert non_pk == ["ix_revokedsession_expires_at"]
+    finally:
+        eng_mig.dispose()

@@ -9,6 +9,7 @@ import ipaddress
 import logging
 import os
 import secrets
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -18,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import HTTPException, Request, WebSocket
+from sqlalchemy.engine.url import make_url
 
 from app.config import Settings, get_settings
 
@@ -28,6 +30,7 @@ ADMIN_SESSION_COOKIE = "omni_admin_session"
 CSRF_COOKIE = "omni_csrf_token"
 CSRF_HEADER = "X-CSRF-Token"
 SESSION_TTL_SECONDS = 12 * 3600
+MAX_REVOKED_SESSIONS = 10000
 MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 _TOKEN_LOCK = threading.Lock()
@@ -243,6 +246,119 @@ def _atomic_write_secret_file(path: Path, token: str) -> None:
         raise
 
 
+def _resolve_revocation_db_path(settings: Settings) -> Path | None:
+    """Resolve file-backed SQLite database path for persistent session revocation, or None for in-memory/other DBs."""
+    db_url = (settings.DATABASE_URL or "").strip()
+    if not db_url or ":memory:" in db_url or "mode=memory" in db_url:
+        return None
+    try:
+        parsed = make_url(db_url)
+    except Exception:
+        return None
+    if not parsed.drivername.startswith("sqlite") or not parsed.database or parsed.database == ":memory:":
+        return None
+    return Path(parsed.database).resolve()
+
+
+def _ensure_revocation_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS revokedsession (
+            token_digest TEXT PRIMARY KEY,
+            expires_at INTEGER NOT NULL,
+            revoked_at INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_revokedsession_expires_at ON revokedsession (expires_at)")
+
+
+def _persist_revoked_digest_sqlite(
+    db_path: Path,
+    digest: str,
+    exp_ts: int,
+    now: int,
+    max_entries: int = MAX_REVOKED_SESSIONS,
+) -> None:
+    effective_max = max(1, int(max_entries))
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
+    try:
+        conn.execute("PRAGMA busy_timeout = 15000")
+        mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+        if not mode_row or str(mode_row[0]).lower() != "wal":
+            conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _ensure_revocation_table(conn)
+            conn.execute("DELETE FROM revokedsession WHERE expires_at < ?", (now,))
+            conn.execute(
+                "INSERT OR REPLACE INTO revokedsession (token_digest, expires_at, revoked_at) VALUES (?, ?, ?)",
+                (digest, exp_ts, now),
+            )
+            row = conn.execute("SELECT COUNT(*) FROM revokedsession").fetchone()
+            total = int(row[0]) if row else 0
+            if total > effective_max:
+                excess = total - effective_max
+                conn.execute(
+                    "DELETE FROM revokedsession WHERE token_digest IN ("
+                    "SELECT token_digest FROM revokedsession ORDER BY expires_at ASC, revoked_at ASC LIMIT ?"
+                    ")",
+                    (excess,),
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+    finally:
+        conn.close()
+
+
+def _is_digest_revoked_sqlite(db_path: Path, digest: str, now: int) -> bool:
+    if not db_path.exists():
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=15.0)
+        conn.execute("PRAGMA busy_timeout = 15000")
+        row = conn.execute(
+            "SELECT 1 FROM revokedsession WHERE token_digest = ? AND expires_at >= ? LIMIT 1",
+            (digest, now),
+        ).fetchone()
+        return row is not None
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return False
+        logger.error("Failed checking SQLite session revocation store (failing closed): %s", exc)
+        return True
+    except Exception as exc:
+        logger.error("Unexpected error checking SQLite session revocation store (failing closed): %s", exc)
+        return True
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _count_revoked_sessions_sqlite(db_path: Path, now: int) -> int:
+    if not db_path.exists():
+        return 0
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=15.0)
+        conn.execute("PRAGMA busy_timeout = 15000")
+        row = conn.execute("SELECT COUNT(*) FROM revokedsession WHERE expires_at >= ?", (now,)).fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.OperationalError:
+        return 0
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 class AdminTokenManager:
     """Manages local admin token generation, rotation, verification, and HMAC-signed sessions."""
 
@@ -291,58 +407,82 @@ class AdminTokenManager:
         sig = hmac.new(secret_key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
         return f"{payload}.{sig}"
 
-    def revoke_session_cookie(self, cookie_val: str | None) -> None:
-        """Verify HMAC signature and bounded TTL, then mark session cookie revoked until expiry."""
+    @staticmethod
+    def _parse_cookie_components(cookie_val: str | None) -> tuple[str, str, str, str, int, int] | None:
         if not cookie_val or not isinstance(cookie_val, str):
-            return
+            return None
         cleaned = cookie_val.strip()
         parts = cleaned.split(".")
         if len(parts) != 3:
-            return
+            return None
         exp_str, nonce, sig = parts
-        if not exp_str.isdigit() or not nonce or not sig:
-            return
+        # Enforce strict ASCII digit length cap before int() to prevent Python >4300-digit DoS
+        if not exp_str.isascii() or not exp_str.isdigit() or len(exp_str) > 16 or not nonce or not sig:
+            return None
         exp_ts = int(exp_str)
         now = int(time.time())
-        # Reject expired, far-future forged, or unsigned cookies so unauthenticated /logout cannot bloat memory
         if exp_ts < now or exp_ts > now + SESSION_TTL_SECONDS + 60:
-            return
+            return None
+        return cleaned, exp_str, nonce, sig, exp_ts, now
+
+    def revoke_session_cookie(self, cookie_val: str | None, max_entries: int = MAX_REVOKED_SESSIONS) -> bool:
+        """Verify HMAC signature and bounded TTL, then persist revocation until expiry."""
+        parsed = self._parse_cookie_components(cookie_val)
+        if parsed is None:
+            return False
+        cleaned, exp_str, nonce, sig, exp_ts, now = parsed
         secret_key = self.get_or_create_token().encode("utf-8")
         expected_sig = hmac.new(secret_key, f"{exp_str}.{nonce}".encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig.encode("utf-8"), expected_sig.encode("utf-8")):
-            return
+            return False
+
+        digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+        effective_max = max(1, int(max_entries))
+        with _SESSION_REVOCATION_LOCK:
+            expired = [k for k, exp in _REVOKED_SESSIONS.items() if exp < now]
+            for k in expired:
+                _REVOKED_SESSIONS.pop(k, None)
+            while len(_REVOKED_SESSIONS) >= effective_max:
+                oldest_key = next(iter(_REVOKED_SESSIONS))
+                _REVOKED_SESSIONS.pop(oldest_key, None)
+            _REVOKED_SESSIONS[digest] = exp_ts
+
+        db_path = _resolve_revocation_db_path(self.settings)
+        if db_path is not None:
+            _persist_revoked_digest_sqlite(db_path, digest, exp_ts, now, max_entries=effective_max)
+        return True
+
+    def verify_session_cookie(self, cookie_val: str | None) -> bool:
+        """Verify signed admin session cookie against HMAC signature, expiration, and persistent revocation."""
+        parsed = self._parse_cookie_components(cookie_val)
+        if parsed is None:
+            return False
+        cleaned, exp_str, nonce, sig, _exp_ts, now = parsed
+        secret_key = self.get_or_create_token().encode("utf-8")
+        expected_sig = hmac.new(secret_key, f"{exp_str}.{nonce}".encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig.encode("utf-8"), expected_sig.encode("utf-8")):
+            return False
 
         digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
         with _SESSION_REVOCATION_LOCK:
             expired = [k for k, exp in _REVOKED_SESSIONS.items() if exp < now]
             for k in expired:
                 _REVOKED_SESSIONS.pop(k, None)
-            if len(_REVOKED_SESSIONS) >= 10000:
-                oldest_key = next(iter(_REVOKED_SESSIONS))
-                _REVOKED_SESSIONS.pop(oldest_key, None)
-            _REVOKED_SESSIONS[digest] = exp_ts
-
-    def verify_session_cookie(self, cookie_val: str | None) -> bool:
-        """Verify signed admin session cookie against revocation, expiration, and current admin token."""
-        if not cookie_val or not isinstance(cookie_val, str):
-            return False
-        cleaned = cookie_val.strip()
-        parts = cleaned.split(".")
-        if len(parts) != 3:
-            return False
-        exp_str, nonce, sig = parts
-        if not exp_str.isdigit() or not nonce or not sig:
-            return False
-        now = int(time.time())
-        if int(exp_str) < now:
-            return False
-        digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
-        with _SESSION_REVOCATION_LOCK:
             if digest in _REVOKED_SESSIONS:
                 return False
-        secret_key = self.get_or_create_token().encode("utf-8")
-        expected_sig = hmac.new(secret_key, f"{exp_str}.{nonce}".encode(), hashlib.sha256).hexdigest()
-        return hmac.compare_digest(sig.encode("utf-8"), expected_sig.encode("utf-8"))
+        db_path = _resolve_revocation_db_path(self.settings)
+        if db_path is not None and _is_digest_revoked_sqlite(db_path, digest, now):
+            return False
+        return True
+
+    def count_revoked_sessions(self) -> int:
+        """Return active non-expired revocation count across SQLite store or memory fallback."""
+        now = int(time.time())
+        db_path = _resolve_revocation_db_path(self.settings)
+        if db_path is not None:
+            return _count_revoked_sessions_sqlite(db_path, now)
+        with _SESSION_REVOCATION_LOCK:
+            return sum(1 for exp in _REVOKED_SESSIONS.values() if exp >= now)
 
 
 def get_token_manager() -> AdminTokenManager:

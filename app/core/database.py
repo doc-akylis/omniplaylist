@@ -17,7 +17,7 @@ from app.config import get_settings
 
 logger = logging.getLogger("omniplaylist.database")
 
-LATEST_SCHEMA_VERSION = 4
+LATEST_SCHEMA_VERSION = 5
 
 
 class MigrationError(RuntimeError):
@@ -80,12 +80,14 @@ def _create_pre_migration_backup(db_path: Path, current_version: int) -> Path | 
     ts = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
     bkp_path = backup_dir / f"{db_path.stem}_v{current_version}_to_v{LATEST_SCHEMA_VERSION}_{ts}.db"
     src = sqlite3.connect(str(db_path), timeout=15.0)
-    dst = sqlite3.connect(str(bkp_path), timeout=15.0)
+    dst: sqlite3.Connection | None = None
     try:
+        dst = sqlite3.connect(str(bkp_path), timeout=15.0)
         src.backup(dst, pages=100, sleep=0.01)
         dst.commit()
     finally:
-        dst.close()
+        if dst is not None:
+            dst.close()
         src.close()
     logger.info("Pre-migration SQLite backup created at %s", bkp_path)
     return bkp_path
@@ -289,11 +291,37 @@ def _migration_v4(conn: Any) -> list[str]:
     return created
 
 
+def _migration_v5(conn: Any) -> list[str]:
+    existing_tables = {
+        row[0] for row in conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    existing_indexes = {
+        row[0] for row in conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+    }
+    created: list[str] = []
+    if "revokedsession" not in existing_tables:
+        conn.exec_driver_sql(
+            """
+            CREATE TABLE IF NOT EXISTS revokedsession (
+                token_digest TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL,
+                revoked_at INTEGER NOT NULL
+            )
+            """
+        )
+        created.append("revokedsession")
+    if "ix_revokedsession_expires_at" not in existing_indexes:
+        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_revokedsession_expires_at ON revokedsession (expires_at)")
+        created.append("ix_revokedsession_expires_at")
+    return created
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[Any], list[str]]]] = [
     (1, "v1_technical_and_musical_columns", _migration_v1),
     (2, "v2_quality_intelligence_and_playlists", _migration_v2),
     (3, "v3_provenance_and_approval_binding", _migration_v3),
     (4, "v4_indexes_and_integrity", _migration_v4),
+    (5, "v5_persistent_session_revocations", _migration_v5),
 ]
 
 REQUIRED_SCHEMA_COLUMNS: dict[str, set[str]] = {
@@ -322,6 +350,7 @@ REQUIRED_SCHEMA_COLUMNS: dict[str, set[str]] = {
         "approved_by_user",
         "approval_fingerprint",
     },
+    "revokedsession": {"token_digest", "expires_at", "revoked_at"},
 }
 
 
@@ -429,6 +458,8 @@ def migrate_db(target_engine: Any | None = None) -> dict[str, Any]:
 
 def init_db(target_engine: Any | None = None) -> dict[str, Any]:
     """Initialize SQLite PRAGMAs, create missing tables, run versioned migrations, and validate schema."""
+    import app.core.models  # noqa: F401
+
     eng = target_engine or engine
     configure_sqlite_engine(eng)
     SQLModel.metadata.create_all(eng)

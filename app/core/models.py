@@ -1,3 +1,4 @@
+import time
 from datetime import UTC, datetime
 from enum import StrEnum
 
@@ -373,3 +374,11 @@ class AcquisitionRecord(SQLModel, table=True):
     error_message: str | None = SQLField(default=None)
     created_at: datetime = SQLField(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = SQLField(default_factory=lambda: datetime.now(UTC))
+
+
+class RevokedSession(SQLModel, table=True):
+    """Persistent store of revoked admin session cookie SHA-256 digests until expiry."""
+
+    token_digest: str = SQLField(primary_key=True)
+    expires_at: int = SQLField(index=True)
+    revoked_at: int = SQLField(default_factory=lambda: int(time.time()))
