@@ -1,7 +1,9 @@
-from typing import Any, Optional
+from typing import Any
+
 import httpx
 
 from app.core.matcher import TrackMatcher
+from app.core.security import build_safe_async_client
 from app.providers.rate_limiter import AsyncRateLimiter
 from app.sources.base import (
     DownloadPermission,
@@ -24,8 +26,8 @@ class AudiusAdapter(ProviderAdapter):
     def __init__(
         self,
         timeout: float = 8.0,
-        rate_limiter: Optional[AsyncRateLimiter] = None,
-        transport: Optional[httpx.AsyncBaseTransport] = None,
+        rate_limiter: AsyncRateLimiter | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.timeout = timeout
         self._rate_limiter = rate_limiter or AsyncRateLimiter(min_interval_sec=0.25)
@@ -45,14 +47,14 @@ class AudiusAdapter(ProviderAdapter):
             formats=["MP3 / Original (quando downloadable=true)"],
             rate_limit_info="API pública v1 sem chave obrigatória (parâmetro app_name).",
             cost_info="Gratuito (Artistas independentes / Eletrônica / Remixes)",
-            restrictions="Download permitido SOMENTE quando o artista habilita is_downloadable/downloadable=true; caso contrário apenas streaming.",
+            restrictions=(
+                "Download permitido SOMENTE quando o artista habilita is_downloadable/"
+                "downloadable=true; caso contrário apenas streaming."
+            ),
         )
 
     def _build_client(self) -> httpx.AsyncClient:
-        kwargs: dict[str, Any] = {"timeout": self.timeout}
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-        return httpx.AsyncClient(**kwargs)
+        return build_safe_async_client(timeout=self.timeout, transport=self._transport)
 
     async def search_tracks(
         self, query: str, limit: int = 10, search_type: str = "track"
@@ -79,7 +81,9 @@ class AudiusAdapter(ProviderAdapter):
                 is_dl = bool(item.get("is_downloadable") or item.get("downloadable"))
                 stream_url = f"{self.BASE_URL}/tracks/{tid}/stream?app_name={self.APP_NAME}" if tid else None
                 dl_url = item.get("download_url") or (
-                    f"{self.BASE_URL}/tracks/{tid}/stream?app_name={self.APP_NAME}&download=true" if (is_dl and tid) else None
+                    f"{self.BASE_URL}/tracks/{tid}/stream?app_name={self.APP_NAME}&download=true"
+                    if (is_dl and tid)
+                    else None
                 )
                 artwork = item.get("artwork") or {}
                 cover_url = artwork.get("1000x1000") or artwork.get("480x480") or artwork.get("150x150")
@@ -93,7 +97,15 @@ class AudiusAdapter(ProviderAdapter):
                         license_name="Audius Creator Free Download",
                         reason="Artista habilitou download gratuito na faixa Audius (downloadable=true).",
                     )
-                    fmts = [FormatOption(codec="mp3", container="mp3", bitrate_kbps=320, is_lossless=False, download_url=dl_url)]
+                    fmts = [
+                        FormatOption(
+                            codec="mp3",
+                            container="mp3",
+                            bitrate_kbps=320,
+                            is_lossless=False,
+                            download_url=dl_url,
+                        )
+                    ]
                 else:
                     perm = DownloadPermission(
                         status=PermissionStatus.STREAMING_ONLY,
@@ -132,8 +144,15 @@ class AudiusAdapter(ProviderAdapter):
     async def health_check(self) -> dict[str, Any]:
         try:
             async with self._build_client() as client:
-                r = await client.get(f"{self.BASE_URL}/tracks/trending", params={"limit": 1, "app_name": self.APP_NAME})
+                r = await client.get(
+                    f"{self.BASE_URL}/tracks/trending",
+                    params={"limit": 1, "app_name": self.APP_NAME},
+                )
                 ok = r.status_code == 200
-                return {"ok": ok, "status": "active" if ok else f"http_{r.status_code}", "detail": "Audius v1 Discovery API acessível"}
+                return {
+                    "ok": ok,
+                    "status": "active" if ok else f"http_{r.status_code}",
+                    "detail": "Audius v1 Discovery API acessível",
+                }
         except Exception as e:
             return {"ok": False, "status": "unreachable", "detail": str(e)}

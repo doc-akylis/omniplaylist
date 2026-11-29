@@ -1,9 +1,11 @@
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
+
 import httpx
 from mutagen.id3 import ID3, USLT, ID3NoHeaderError
 
 from app.core.models import UnifiedTrack
+from app.core.security import build_safe_async_client
 from app.providers.rate_limiter import AsyncRateLimiter
 
 
@@ -18,20 +20,21 @@ class LyricsEngine:
     def __init__(
         self,
         timeout: float = 8.0,
-        rate_limiter: Optional[AsyncRateLimiter] = None,
-        transport: Optional[httpx.AsyncBaseTransport] = None,
+        rate_limiter: AsyncRateLimiter | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.timeout = timeout
         self._rate_limiter = rate_limiter or AsyncRateLimiter(min_interval_sec=0.25)
         self._transport = transport
 
     def _build_client(self) -> httpx.AsyncClient:
-        kwargs: dict[str, Any] = {"timeout": self.timeout}
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-        return httpx.AsyncClient(**kwargs)
+        return build_safe_async_client(
+            timeout=self.timeout,
+            allowed_hosts={"lrclib.net"},
+            transport=self._transport,
+        )
 
-    async def fetch_lyrics(self, track: UnifiedTrack) -> tuple[Optional[str], Optional[str]]:
+    async def fetch_lyrics(self, track: UnifiedTrack) -> tuple[str | None, str | None]:
         """Fetch lyrics for a given track from LRCLIB.
 
         Returns: (synced_lyrics_lrc, plain_lyrics)
@@ -60,9 +63,7 @@ class LyricsEngine:
                 # 2. Fallback search via /api/search
                 await self._rate_limiter.acquire()
                 search_query = f"{track.artist} {track.title}".strip()
-                search_resp = await client.get(
-                    f"{self.LRCLIB_BASE_URL}/search", params={"q": search_query}
-                )
+                search_resp = await client.get(f"{self.LRCLIB_BASE_URL}/search", params={"q": search_query})
                 if search_resp.status_code == 200:
                     results = search_resp.json()
                     if isinstance(results, list) and results:
@@ -91,7 +92,7 @@ class LyricsEngine:
                 print(f"[LyricsEngine] Search error for '{clean}': {e}")
         return []
 
-    def save_lrc_file(self, track: UnifiedTrack, output_dir: Optional[Path] = None) -> Optional[Path]:
+    def save_lrc_file(self, track: UnifiedTrack, output_dir: Path | None = None) -> Path | None:
         """Save synced lyrics as a .lrc file on disk alongside the audio file."""
         if not track.lyrics_synced:
             return None
@@ -107,9 +108,7 @@ class LyricsEngine:
         lrc_path.write_text(track.lyrics_synced, encoding="utf-8")
         return lrc_path
 
-    def embed_lyrics_to_audio(
-        self, file_path: Path, plain_lyrics: Optional[str]
-    ) -> bool:
+    def embed_lyrics_to_audio(self, file_path: Path, plain_lyrics: str | None) -> bool:
         """Embed plain text lyrics into MP3 file ID3 tags (USLT frame)."""
         if not plain_lyrics or not file_path.exists():
             return False

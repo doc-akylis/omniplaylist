@@ -1,4 +1,3 @@
-from typing import Optional
 from app.core.models import UnifiedTrack
 
 
@@ -8,9 +7,12 @@ class AudioAnalyzer:
     # Standard Musical Key to Camelot Wheel mapping
     KEY_TO_CAMELOT = {
         # Minor keys (A)
-        "abm": "1A", "g#m": "1A",
-        "ebm": "2A", "d#m": "2A",
-        "bbm": "3A", "a#m": "3A",
+        "abm": "1A",
+        "g#m": "1A",
+        "ebm": "2A",
+        "d#m": "2A",
+        "bbm": "3A",
+        "a#m": "3A",
         "fm": "4A",
         "cm": "5A",
         "gm": "6A",
@@ -18,15 +20,22 @@ class AudioAnalyzer:
         "am": "8A",
         "em": "9A",
         "bm": "10A",
-        "f#m": "11A", "gbm": "11A",
-        "c#m": "12A", "dbm": "12A",
+        "f#m": "11A",
+        "gbm": "11A",
+        "c#m": "12A",
+        "dbm": "12A",
         # Major keys (B)
         "b": "1B",
-        "f#": "2B", "gb": "2B",
-        "db": "3B", "c#": "3B",
-        "ab": "4B", "g#": "4B",
-        "eb": "5B", "d#": "5B",
-        "bb": "6B", "a#": "6B",
+        "f#": "2B",
+        "gb": "2B",
+        "db": "3B",
+        "c#": "3B",
+        "ab": "4B",
+        "g#": "4B",
+        "eb": "5B",
+        "d#": "5B",
+        "bb": "6B",
+        "a#": "6B",
         "f": "7B",
         "c": "8B",
         "g": "9B",
@@ -36,22 +45,16 @@ class AudioAnalyzer:
     }
 
     @classmethod
-    def normalize_to_camelot(cls, key_str: Optional[str]) -> Optional[str]:
+    def normalize_to_camelot(cls, key_str: str | None) -> str | None:
         """Convert standard key notation (e.g. 'Am', 'C#m', 'F Major') to Camelot code (e.g. '8A')."""
         if not key_str:
             return None
 
-        clean = (
-            key_str.lower()
-            .replace("major", "")
-            .replace("minor", "m")
-            .replace(" ", "")
-            .strip()
-        )
+        clean = key_str.lower().replace("major", "").replace("minor", "m").replace(" ", "").strip()
         return cls.KEY_TO_CAMELOT.get(clean, key_str.upper())
 
     @classmethod
-    def are_keys_compatible(cls, key1: Optional[str], key2: Optional[str]) -> bool:
+    def are_keys_compatible(cls, key1: str | None, key2: str | None) -> bool:
         """Check if two Camelot keys are harmonically compatible for DJ mixing.
 
         Compatible rules:
@@ -107,6 +110,9 @@ class AudioAnalyzer:
             # If current and next are incompatible, but current and third are, swap them if BPM delta is small
             if not self.are_keys_compatible(curr.key, nxt.key) and self.are_keys_compatible(curr.key, third.key):
                 if abs((nxt.bpm or 0) - (third.bpm or 0)) <= 6.0:
-                    sorted_tracks[i + 1], sorted_tracks[i + 2] = sorted_tracks[i + 2], sorted_tracks[i + 1]
+                    sorted_tracks[i + 1], sorted_tracks[i + 2] = (
+                        sorted_tracks[i + 2],
+                        sorted_tracks[i + 1],
+                    )
 
         return sorted_tracks + without_bpm

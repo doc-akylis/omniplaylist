@@ -1,22 +1,23 @@
 import asyncio
-from dataclasses import dataclass
 import json
-from pathlib import Path
 import shutil
-from typing import Any, Optional
+from dataclasses import dataclass
+from pathlib import Path
+
 import httpx
 
 from app.config import get_settings
+from app.core.security import build_safe_async_client
 
 
 @dataclass
 class AcoustIDMatch:
     """Acoustic fingerprint identification result."""
 
-    acoustid_id: Optional[str] = None
-    musicbrainz_recording_id: Optional[str] = None
-    title: Optional[str] = None
-    artist: Optional[str] = None
+    acoustid_id: str | None = None
+    musicbrainz_recording_id: str | None = None
+    title: str | None = None
+    artist: str | None = None
     score: float = 0.0
 
 
@@ -31,9 +32,9 @@ class AcoustIDProvider:
 
     def __init__(
         self,
-        api_key: Optional[str] = None,
+        api_key: str | None = None,
         timeout: float = 10.0,
-        transport: Optional[httpx.AsyncBaseTransport] = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.api_key = api_key if api_key is not None else get_settings().ACOUSTID_API_KEY
         self.timeout = timeout
@@ -43,7 +44,7 @@ class AcoustIDProvider:
         """Return True if API key is configured and fpcalc binary is present."""
         return bool(self.api_key and self.api_key.strip() and shutil.which("fpcalc"))
 
-    async def compute_fingerprint(self, file_path: Path) -> Optional[tuple[int, str]]:
+    async def compute_fingerprint(self, file_path: Path) -> tuple[int, str] | None:
         """Run fpcalc -json asynchronously to extract (duration_sec, fingerprint)."""
         if not file_path.exists() or not shutil.which("fpcalc"):
             return None
@@ -68,7 +69,7 @@ class AcoustIDProvider:
             print(f"[AcoustIDProvider] fpcalc error for {file_path}: {e}")
         return None
 
-    async def identify_file(self, file_path: Path) -> Optional[AcoustIDMatch]:
+    async def identify_file(self, file_path: Path) -> AcoustIDMatch | None:
         """Identify an audio file via acoustic fingerprint. Skips gracefully if unconfigured."""
         if not self.is_available() or not file_path.exists():
             return None
@@ -78,11 +79,7 @@ class AcoustIDProvider:
             return None
 
         duration, fingerprint = fp_data
-        kwargs: dict[str, Any] = {"timeout": self.timeout}
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-
-        async with httpx.AsyncClient(**kwargs) as client:
+        async with build_safe_async_client(timeout=self.timeout, transport=self._transport) as client:
             try:
                 resp = await client.get(
                     self.BASE_URL,

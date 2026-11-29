@@ -1,8 +1,10 @@
 import re
-from typing import Any, Optional
+from typing import Any
+
 import httpx
 
 from app.core.matcher import TrackMatcher
+from app.core.security import build_safe_async_client
 from app.providers.rate_limiter import AsyncRateLimiter
 from app.sources.base import (
     DownloadPermission,
@@ -25,8 +27,8 @@ class WikimediaCommonsAdapter(ProviderAdapter):
     def __init__(
         self,
         timeout: float = 8.0,
-        rate_limiter: Optional[AsyncRateLimiter] = None,
-        transport: Optional[httpx.AsyncBaseTransport] = None,
+        rate_limiter: AsyncRateLimiter | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.timeout = timeout
         self._rate_limiter = rate_limiter or AsyncRateLimiter(min_interval_sec=0.3)
@@ -49,13 +51,11 @@ class WikimediaCommonsAdapter(ProviderAdapter):
         )
 
     def _build_client(self) -> httpx.AsyncClient:
-        kwargs: dict[str, Any] = {
-            "timeout": self.timeout,
-            "headers": {"User-Agent": self.USER_AGENT},
-        }
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-        return httpx.AsyncClient(**kwargs)
+        return build_safe_async_client(
+            timeout=self.timeout,
+            headers={"User-Agent": self.USER_AGENT},
+            transport=self._transport,
+        )
 
     @staticmethod
     def _strip_html(val: str) -> str:
@@ -153,6 +153,10 @@ class WikimediaCommonsAdapter(ProviderAdapter):
             async with self._build_client() as client:
                 r = await client.get(self.API_URL, params={"action": "query", "meta": "siteinfo", "format": "json"})
                 ok = r.status_code == 200
-                return {"ok": ok, "status": "active" if ok else f"http_{r.status_code}", "detail": "Wikimedia Commons API acessível"}
+                return {
+                    "ok": ok,
+                    "status": "active" if ok else f"http_{r.status_code}",
+                    "detail": "Wikimedia Commons API acessível",
+                }
         except Exception as e:
             return {"ok": False, "status": "unreachable", "detail": str(e)}

@@ -1,7 +1,9 @@
-from typing import Any, Optional
+from typing import Any
+
 import httpx
 
 from app.core.models import UnifiedTrack
+from app.core.security import build_safe_async_client
 from app.providers.base import BaseMusicProvider
 
 
@@ -17,16 +19,13 @@ class DeezerProvider(BaseMusicProvider):
     def __init__(
         self,
         timeout: float = 10.0,
-        transport: Optional[httpx.AsyncBaseTransport] = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.timeout = timeout
         self._transport = transport
 
     def _build_client(self) -> httpx.AsyncClient:
-        kwargs: dict[str, Any] = {"timeout": self.timeout}
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-        return httpx.AsyncClient(**kwargs)
+        return build_safe_async_client(timeout=self.timeout, transport=self._transport)
 
     async def authenticate(self) -> bool:
         """Deezer search and metadata retrieval does not require authentication."""
@@ -35,11 +34,7 @@ class DeezerProvider(BaseMusicProvider):
     def _to_unified_track(self, item: dict[str, Any]) -> UnifiedTrack:
         """Convert a Deezer track JSON item to a UnifiedTrack instance."""
         artist_obj = item.get("artist", {})
-        artist_name = (
-            artist_obj.get("name")
-            if isinstance(artist_obj, dict)
-            else str(artist_obj or "Unknown Artist")
-        )
+        artist_name = artist_obj.get("name") if isinstance(artist_obj, dict) else str(artist_obj or "Unknown Artist")
 
         album_obj = item.get("album", {})
         album_name = album_obj.get("title") if isinstance(album_obj, dict) else None
@@ -47,11 +42,7 @@ class DeezerProvider(BaseMusicProvider):
         # Prefer XL or Big cover art
         cover_url = None
         if isinstance(album_obj, dict):
-            cover_url = (
-                album_obj.get("cover_xl")
-                or album_obj.get("cover_big")
-                or album_obj.get("cover_medium")
-            )
+            cover_url = album_obj.get("cover_xl") or album_obj.get("cover_big") or album_obj.get("cover_medium")
 
         duration_sec = item.get("duration", 0)
         duration_ms = duration_sec * 1000 if duration_sec else None
@@ -95,7 +86,7 @@ class DeezerProvider(BaseMusicProvider):
                 print(f"[DeezerProvider] Search error for '{query}': {e}")
         return []
 
-    async def get_track(self, track_id: str) -> Optional[UnifiedTrack]:
+    async def get_track(self, track_id: str) -> UnifiedTrack | None:
         """Retrieve full details for a single track by Deezer ID (including ISRC & BPM)."""
         async with self._build_client() as client:
             try:
@@ -110,7 +101,7 @@ class DeezerProvider(BaseMusicProvider):
 
     async def get_playlist(self, playlist_id: str) -> list[UnifiedTrack]:
         """Fetch all tracks in a Deezer public playlist."""
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with self._build_client() as client:
             try:
                 resp = await client.get(f"{self.BASE_URL}/playlist/{playlist_id}")
                 if resp.status_code == 200:
@@ -121,9 +112,7 @@ class DeezerProvider(BaseMusicProvider):
                 print(f"[DeezerProvider] Get playlist error ({playlist_id}): {e}")
         return []
 
-    async def create_playlist(
-        self, name: str, tracks: list[UnifiedTrack], description: str = ""
-    ) -> str:
+    async def create_playlist(self, name: str, tracks: list[UnifiedTrack], description: str = "") -> str:
         """Create playlist requires user OAuth on Deezer.
 
         Returns simulated/placeholder identifier when unauthenticated.

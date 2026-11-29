@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any, Optional
+import unicodedata
+from typing import TYPE_CHECKING, Any
+
 from rapidfuzz import fuzz
+
 from app.core.models import MatchResult, UnifiedTrack
 
 if TYPE_CHECKING:
@@ -10,10 +13,14 @@ if TYPE_CHECKING:
 
 
 VERSION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("cover", re.compile(r"\b(cover|tribute|in the style of|performed by)\b", re.IGNORECASE)),
     ("live", re.compile(r"\b(live|ao vivo|unplugged|in concert|session)\b", re.IGNORECASE)),
     ("remix", re.compile(r"\b(remix|rework|bootleg|vip mix|dub mix|club mix)\b", re.IGNORECASE)),
     ("extended", re.compile(r"\b(extended|ext\.? mix|12[\"\s]?mix|full length)\b", re.IGNORECASE)),
-    ("radio_edit", re.compile(r"\b(radio edit|single edit|edit version|short edit)\b", re.IGNORECASE)),
+    (
+        "radio_edit",
+        re.compile(r"\b(radio edit|single edit|edit version|short edit)\b", re.IGNORECASE),
+    ),
     ("remaster", re.compile(r"\b(remaster(?:ed)?(?:\s*\d{4})?)\b", re.IGNORECASE)),
     ("acoustic", re.compile(r"\b(acoustic|ac[uú]stico|stripped)\b", re.IGNORECASE)),
     ("instrumental", re.compile(r"\b(instrumental|karaoke|backing track)\b", re.IGNORECASE)),
@@ -23,9 +30,35 @@ VERSION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("explicit", re.compile(r"\b(explicit)\b", re.IGNORECASE)),
 ]
 
+# Recording versions that represent distinct musical performances/edits
+STRICTLY_INCOMPATIBLE_VERSIONS: frozenset[str] = frozenset(
+    {
+        "cover",
+        "live",
+        "remix",
+        "extended",
+        "acoustic",
+        "instrumental",
+        "demo",
+        "rerecording",
+        "clean",
+        "explicit",
+    }
+)
+
+_FEAT_IN_TITLE_RE = re.compile(
+    r"[\(\[\{]?\s*(?:feat\.?|ft\.?|featuring)\s+([^)\]}]+)[\)\]\}]?",
+    re.IGNORECASE,
+)
+
+
+def _strip_accents(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
 
 class TrackMatcher:
-    """Equivalence engine for matching songs across platforms using ISRC and RapidFuzz."""
+    """Equivalence engine for matching songs across platforms using ISRC, version awareness, and RapidFuzz."""
 
     def __init__(self, fuzzy_threshold: float = 0.82, duration_tolerance_sec: int = 8):
         self.fuzzy_threshold = fuzzy_threshold
@@ -33,24 +66,47 @@ class TrackMatcher:
 
     @staticmethod
     def clean_text(text: str) -> str:
-        """Sanitize title or artist string by removing common noise."""
+        """Sanitize title or artist string by normalizing Unicode accents and removing noise tags."""
         if not text:
             return ""
-        cleaned = text.lower()
-        # Remove patterns like (Official Video), [Remastered], (Radio Edit), (feat. X), etc.
+        cleaned = _strip_accents(text.lower())
         cleaned = re.sub(
-            r"[\(\[\{].*?(official|video|audio|remastered|remaster|radio edit|edit|deluxe|version|feat|ft\.).*?[\)\]\}]",
-            "",
+            r"[\(\[\{].*?(official|video|audio|remastered|remaster|radio edit|edit|"
+            r"deluxe|version|feat|ft\.|featuring|explicit|clean).*?[\)\]\}]",
+            " ",
             cleaned,
         )
+        cleaned = re.sub(r"\b(?:feat\.?|ft\.?|featuring)\b", " ", cleaned)
         cleaned = re.sub(r"[^\w\s]", " ", cleaned)
         return " ".join(cleaned.split())
 
-    def match(self, source: UnifiedTrack, candidate: UnifiedTrack) -> MatchResult:
+    @staticmethod
+    def _extract_featured_artists(title: str) -> str:
+        if not title:
+            return ""
+        matches = _FEAT_IN_TITLE_RE.findall(_strip_accents(title.lower()))
+        if not matches:
+            return ""
+        joined = " ".join(matches)
+        return " ".join(re.sub(r"[^\w\s]", " ", joined).split())
+
+    @staticmethod
+    def _normalize_isrc(isrc: str | None) -> str:
+        return re.sub(r"[^A-Z0-9]", "", (isrc or "").upper())
+
+    def match(
+        self,
+        source: UnifiedTrack,
+        candidate: UnifiedTrack,
+        strict_version: bool = False,
+    ) -> MatchResult:
         """Compute matching confidence between a source track and a candidate track."""
-        # 1. Exact ISRC match (Highest confidence)
-        if source.isrc and candidate.isrc:
-            if source.isrc.strip().upper() == candidate.isrc.strip().upper():
+        src_isrc = self._normalize_isrc(source.isrc)
+        cand_isrc = self._normalize_isrc(candidate.isrc)
+
+        # 1. Exact ISRC match / explicit divergent ISRC rejection
+        if src_isrc and cand_isrc:
+            if src_isrc == cand_isrc:
                 return MatchResult(
                     source_track=source,
                     target_track=candidate,
@@ -58,30 +114,85 @@ class TrackMatcher:
                     match_strategy="isrc_exact",
                     matched=True,
                 )
+            return MatchResult(
+                source_track=source,
+                target_track=candidate,
+                confidence_score=0.0,
+                match_strategy="isrc_divergent",
+                matched=False,
+            )
 
-        # 2. Duration check if both durations are available
+        # 2. Version compatibility check (never conflate live/remix/cover/acoustic/etc. with original)
+        src_ver = self.detect_version_type(source.title, source.album)
+        cand_ver = self.detect_version_type(candidate.title, candidate.album)
+        if src_ver != cand_ver:
+            if strict_version:
+                return MatchResult(
+                    source_track=source,
+                    target_track=candidate,
+                    confidence_score=0.0,
+                    match_strategy="version_mismatch",
+                    matched=False,
+                )
+            if src_ver in STRICTLY_INCOMPATIBLE_VERSIONS or cand_ver in STRICTLY_INCOMPATIBLE_VERSIONS:
+                return MatchResult(
+                    source_track=source,
+                    target_track=candidate,
+                    confidence_score=0.0,
+                    match_strategy="version_mismatch",
+                    matched=False,
+                )
+            if (
+                ("radio_edit" in (src_ver, cand_ver))
+                and source.duration_ms
+                and candidate.duration_ms
+                and abs(source.duration_ms - candidate.duration_ms) > self.duration_tolerance_ms
+            ):
+                return MatchResult(
+                    source_track=source,
+                    target_track=candidate,
+                    confidence_score=0.0,
+                    match_strategy="version_mismatch",
+                    matched=False,
+                )
+
+        # 3. Duration check if both durations are available
         duration_penalty = 1.0
+        duration_mismatch_hard = False
         if source.duration_ms and candidate.duration_ms:
             delta = abs(source.duration_ms - candidate.duration_ms)
-            if delta > self.duration_tolerance_ms:
-                duration_penalty = max(0.5, 1.0 - (delta / (self.duration_tolerance_ms * 3)))
+            if delta > max(self.duration_tolerance_ms, 15000):
+                duration_mismatch_hard = True
+                duration_penalty = max(0.35, 1.0 - (delta / (self.duration_tolerance_ms * 3)))
+            elif delta > self.duration_tolerance_ms:
+                duration_penalty = max(0.6, 1.0 - (delta / (self.duration_tolerance_ms * 3)))
 
-        # 3. Fuzzy string matching on title and artist
-        clean_src_title = self.clean_text(source.title)
-        clean_cand_title = self.clean_text(candidate.title)
-        clean_src_artist = self.clean_text(source.artist)
-        clean_cand_artist = self.clean_text(candidate.artist)
+        # 4. Fuzzy string matching on title and artist (incorporating featured artists cleanly)
+        clean_src_title = self._clean_core_title(source.title)
+        clean_cand_title = self._clean_core_title(candidate.title)
 
-        # Use combination of token_sort_ratio and token_set_ratio for title resilience
+        src_feat = self._extract_featured_artists(source.title)
+        cand_feat = self._extract_featured_artists(candidate.title)
+        clean_src_artist = self.clean_text(f"{source.artist} {src_feat}".strip())
+        clean_cand_artist = self.clean_text(f"{candidate.artist} {cand_feat}".strip())
+
         t_sort = fuzz.token_sort_ratio(clean_src_title, clean_cand_title) / 100.0
         t_set = fuzz.token_set_ratio(clean_src_title, clean_cand_title) / 100.0
-        title_score = (0.5 * t_sort) + (0.5 * t_set)
-        artist_score = fuzz.token_set_ratio(clean_src_artist, clean_cand_artist) / 100.0
+        title_score = (0.55 * t_sort) + (0.45 * t_set)
 
-        # Weighted composite score: 60% title, 40% artist, scaled by duration alignment
-        composite_score = ((0.6 * title_score) + (0.4 * artist_score)) * duration_penalty
+        a_sort = fuzz.token_sort_ratio(clean_src_artist, clean_cand_artist) / 100.0
+        a_set = fuzz.token_set_ratio(clean_src_artist, clean_cand_artist) / 100.0
+        artist_score = (0.60 * a_sort) + (0.40 * a_set)
 
-        is_match = composite_score >= self.fuzzy_threshold
+        composite_score = ((0.55 * title_score) + (0.45 * artist_score)) * duration_penalty
+
+        # Enforce individual title/artist floors so identical titles by different artists NEVER match
+        is_match = (
+            not duration_mismatch_hard
+            and title_score >= 0.72
+            and artist_score >= 0.65
+            and composite_score >= self.fuzzy_threshold
+        )
 
         return MatchResult(
             source_track=source,
@@ -92,33 +203,40 @@ class TrackMatcher:
         )
 
     def find_best_match(
-        self, source: UnifiedTrack, candidates: list[UnifiedTrack]
-    ) -> Optional[MatchResult]:
+        self,
+        source: UnifiedTrack,
+        candidates: list[UnifiedTrack],
+        strict_version: bool = False,
+    ) -> MatchResult | None:
         """Find candidate with highest confidence above threshold."""
-        best_result: Optional[MatchResult] = None
+        best_result: MatchResult | None = None
         best_score = -1.0
 
         for candidate in candidates:
-            res = self.match(source, candidate)
-            if res.confidence_score > best_score:
+            res = self.match(source, candidate, strict_version=strict_version)
+            if res.matched and res.confidence_score > best_score:
                 best_score = res.confidence_score
                 best_result = res
 
-        if best_result and best_result.matched:
-            return best_result
-        return None
+        return best_result
 
     @staticmethod
-    def detect_version_type(title: str, album: Optional[str] = None) -> str:
-        """Classify version label (original, remaster, live, remix, extended, radio_edit, etc.)."""
-        title_str = title or ""
-        album_str = album or ""
+    def detect_version_type(title: str, album: str | None = None) -> str:
+        """Classify version label (original, remaster, live, remix, cover, extended, radio_edit, etc.)."""
+        title_str = _strip_accents(title or "")
+        album_str = _strip_accents(album or "")
         for label, pattern in VERSION_PATTERNS:
             if pattern.search(title_str):
                 return label
-        # Check album only for live / remaster / acoustic / instrumental / demo if title didn't specify
         for label, pattern in VERSION_PATTERNS:
-            if label in ("live", "remaster", "acoustic", "instrumental", "demo") and pattern.search(album_str):
+            if label in (
+                "cover",
+                "live",
+                "remaster",
+                "acoustic",
+                "instrumental",
+                "demo",
+            ) and pattern.search(album_str):
                 return label
         return "original"
 
@@ -127,13 +245,11 @@ class TrackMatcher:
         """Clean title while removing version tags only after version_type has already been classified."""
         cleaned = TrackMatcher.clean_text(title)
         for _, pattern in VERSION_PATTERNS:
-            cleaned = pattern.sub("", cleaned)
+            cleaned = pattern.sub(" ", cleaned)
         return " ".join(cleaned.split()) or TrackMatcher.clean_text(title)
 
-    def group_recordings(
-        self, results: list[NormalizedTrackResult]
-    ) -> list[GroupedRecording]:
-        """Group multi-source normalized results by ISRC, MBID, or fuzzy title/artist + duration + exact version_type."""
+    def group_recordings(self, results: list[NormalizedTrackResult]) -> list[GroupedRecording]:
+        """Group multi-source results by ISRC, MBID, or fuzzy title/artist + duration + version_type."""
         from app.sources.base import GroupedRecording, PermissionStatus
 
         if not results:
@@ -142,45 +258,46 @@ class TrackMatcher:
         clusters: list[dict[str, Any]] = []
         for item in results:
             v_type = item.version_type or self.detect_version_type(item.title, item.album)
-            norm_isrc = re.sub(r"[^A-Z0-9]", "", (item.isrc or "").upper())
+            norm_isrc = self._normalize_isrc(item.isrc)
             norm_mbid = (item.mbid or "").strip().lower()
             core_title = self._clean_core_title(item.title)
-            clean_artist = self.clean_text(item.artist)
+            feat_art = self._extract_featured_artists(item.title)
+            clean_artist = self.clean_text(f"{item.artist} {feat_art}".strip())
 
-            matched_cluster: Optional[dict[str, Any]] = None
+            matched_cluster: dict[str, Any] | None = None
             matched_score = 0.0
-            matched_strategy = "exact"
 
             for cluster in clusters:
                 if cluster["version_type"] != v_type:
                     continue
 
-                if norm_isrc and cluster["isrc"] and norm_isrc == cluster["isrc"]:
-                    matched_cluster = cluster
-                    matched_score = 1.0
-                    matched_strategy = "isrc"
-                    break
+                if norm_isrc and cluster["isrc"]:
+                    if norm_isrc == cluster["isrc"]:
+                        matched_cluster = cluster
+                        matched_score = 1.0
+                        break
+                    continue
 
                 if norm_mbid and cluster["mbid"] and norm_mbid == cluster["mbid"]:
                     matched_cluster = cluster
                     matched_score = 0.99
-                    matched_strategy = "mbid"
                     break
 
-                # Fuzzy matching on cleaned core title & artist + duration check
                 title_sim = fuzz.token_sort_ratio(core_title, cluster["core_title"]) / 100.0
-                artist_sim = fuzz.token_set_ratio(clean_artist, cluster["clean_artist"]) / 100.0
+                a_sort = fuzz.token_sort_ratio(clean_artist, cluster["clean_artist"]) / 100.0
+                a_set = fuzz.token_set_ratio(clean_artist, cluster["clean_artist"]) / 100.0
+                artist_sim = (0.60 * a_sort) + (0.40 * a_set)
                 combined = (title_sim * 0.6) + (artist_sim * 0.4)
 
                 if combined >= self.fuzzy_threshold and title_sim >= 0.72 and artist_sim >= 0.70:
                     c_dur = cluster["duration_ms"]
-                    if item.duration_ms and c_dur:
+                    both_full = not item.is_preview_only and not all(c.is_preview_only for c in cluster["candidates"])
+                    if both_full and item.duration_ms and c_dur:
                         if abs(item.duration_ms - c_dur) > self.duration_tolerance_ms:
                             continue
                     if combined > matched_score:
                         matched_cluster = cluster
                         matched_score = combined
-                        matched_strategy = "fuzzy_versioned"
 
             if matched_cluster is not None:
                 matched_cluster["candidates"].append(item)
@@ -193,6 +310,12 @@ class TrackMatcher:
                 if not matched_cluster["album"] and item.album:
                     matched_cluster["album"] = item.album
                 if not matched_cluster["duration_ms"] and item.duration_ms:
+                    matched_cluster["duration_ms"] = item.duration_ms
+                elif (
+                    not item.is_preview_only
+                    and item.duration_ms
+                    and all(c.is_preview_only for c in matched_cluster["candidates"])
+                ):
                     matched_cluster["duration_ms"] = item.duration_ms
                 matched_cluster["confidence"] = min(matched_cluster["confidence"], round(matched_score, 3))
             else:
@@ -218,8 +341,7 @@ class TrackMatcher:
         for idx, cl in enumerate(clusters):
             cands: list[NormalizedTrackResult] = cl["candidates"]
             has_free = any(
-                c.permission.downloadable and c.permission.status == PermissionStatus.ALLOWED_FREE
-                for c in cands
+                c.permission.downloadable and c.permission.status == PermissionStatus.ALLOWED_FREE for c in cands
             )
             has_comm = any(
                 c.permission.downloadable

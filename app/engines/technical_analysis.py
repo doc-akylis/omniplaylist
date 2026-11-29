@@ -3,18 +3,16 @@ import json
 import os
 import re
 import shutil
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from sqlmodel import Session, select
 
-from app.core.models import UnifiedTrack
-from app.core.database import get_session
 from app.config import get_settings
+from app.core.models import UnifiedTrack
 
 
 @dataclass
@@ -31,8 +29,8 @@ class FFProbeInfo:
     sample_rate_hz: int
     channels: int
     channel_layout: str
-    bit_depth: Optional[int]
-    bits_per_raw_sample: Optional[int]
+    bit_depth: int | None
+    bits_per_raw_sample: int | None
     tags: dict[str, str]
 
 
@@ -100,13 +98,28 @@ def _resolve_ffmpeg_binary(binary_name: str) -> str:
         return str(candidate)
 
     # 5. Locais comuns Windows
+    local_app_data = Path(os.environ.get("LOCALAPPDATA", ""))
+    winget_links = local_app_data / "Microsoft" / "WinGet" / "Links" / f"{binary_name}.exe"
+    if winget_links.exists():
+        return str(winget_links)
+
+    winget_pkgs = local_app_data / "Microsoft" / "WinGet" / "Packages"
+    if winget_pkgs.exists():
+        for match in sorted(winget_pkgs.glob(f"Gyan.FFmpeg*/ffmpeg-*/bin/{binary_name}.exe"), reverse=True):
+            if match.exists():
+                return str(match)
+
     common_paths = [
-        # WinGet
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages" / "Gyan.FFmpeg*" / "ffmpeg-*/bin" / f"{binary_name}.exe",
         # Chocolatey
         Path("C:/ProgramData/chocolatey/bin") / f"{binary_name}.exe",
         # Scoop
-        Path(os.environ.get("USERPROFILE", "")) / "scoop" / "apps" / "ffmpeg" / "current" / "bin" / f"{binary_name}.exe",
+        Path(os.environ.get("USERPROFILE", ""))
+        / "scoop"
+        / "apps"
+        / "ffmpeg"
+        / "current"
+        / "bin"
+        / f"{binary_name}.exe",
         # Manual C:\ffmpeg
         Path("C:/ffmpeg/bin") / f"{binary_name}.exe",
         # Manual C:\Program Files\ffmpeg
@@ -114,20 +127,13 @@ def _resolve_ffmpeg_binary(binary_name: str) -> str:
         Path("C:/Program Files (x86)/ffmpeg/bin") / f"{binary_name}.exe",
     ]
     for pattern in common_paths:
-        # Handle glob patterns
-        if "*" in str(pattern):
-            parent = pattern.parent
-            if parent.exists():
-                for match in parent.glob(pattern.name):
-                    if match.exists():
-                        return str(match)
-        else:
-            if pattern.exists():
-                return str(pattern)
+        if pattern.exists():
+            return str(pattern)
 
     # 6. imageio_ffmpeg (fallback se instalado)
     try:
         import imageio_ffmpeg
+
         if binary_name == "ffmpeg":
             return imageio_ffmpeg.get_ffmpeg_exe()
         # ffprobe não vem com imageio_ffmpeg, mas tenta o mesmo dir
@@ -150,8 +156,8 @@ class TechnicalAnalysisEngine:
         target_lufs: float = -14.0,
         silence_threshold_db: float = -50.0,
         max_concurrent: int = 3,
-        ffmpeg_path: Optional[str] = None,
-        ffprobe_path: Optional[str] = None,
+        ffmpeg_path: str | None = None,
+        ffprobe_path: str | None = None,
     ):
         self.target_lufs = target_lufs
         self.silence_threshold_db = silence_threshold_db
@@ -169,7 +175,7 @@ class TechnicalAnalysisEngine:
             print(f"[TechnicalAnalysis] Using ffprobe: {self.ffprobe_cmd}")
 
     # --- FFprobe: inspeção técnica rápida e precisa ---
-    async def probe_file(self, file_path: Path) -> Optional[FFProbeInfo]:
+    async def probe_file(self, file_path: Path) -> FFProbeInfo | None:
         """Executa ffprobe -show_format -show_streams -print_format json"""
         if not file_path.exists():
             return None
@@ -227,9 +233,7 @@ class TechnicalAnalysisEngine:
                 format_name=format_info.get("format_name", ""),
                 format_long_name=format_info.get("format_long_name", ""),
                 duration_sec=float(format_info.get("duration", 0.0)),
-                bitrate_kbps=int(format_info.get("bit_rate", 0)) // 1000
-                if format_info.get("bit_rate")
-                else 0,
+                bitrate_kbps=int(format_info.get("bit_rate", 0)) // 1000 if format_info.get("bit_rate") else 0,
                 size_bytes=int(format_info.get("size", 0)),
                 codec_name=audio_stream.get("codec_name", ""),
                 codec_long_name=audio_stream.get("codec_long_name", ""),
@@ -246,7 +250,7 @@ class TechnicalAnalysisEngine:
             return None
 
     # --- FFmpeg Single Pass: análise completa em uma única decodificação ---
-    async def analyze_audio(self, file_path: Path) -> Optional[FFmpegAnalysis]:
+    async def analyze_audio(self, file_path: Path) -> FFmpegAnalysis | None:
         """
         Executa pipeline único com filtros encadeados:
         -af "ebur128=peak=true,astats=measure_perchannel=none:metadata=1:reset=1,silencedetect=n=-50dB:d=0.5"
@@ -293,20 +297,17 @@ class TechnicalAnalysisEngine:
             # Parsear stderr unificado
             result = self._parse_combined_output(output)
             if "integrated_lufs" not in result and "rms_level_db" not in result:
-                print(
-                    f"[TechnicalAnalysis] Could not parse FFmpeg metrics for {file_path}: "
-                    f"{output[-500:]}"
-                )
+                print(f"[TechnicalAnalysis] Could not parse FFmpeg metrics for {file_path}: {output[-500:]}")
                 return None
 
             return FFmpegAnalysis(
-                integrated_lufs=result.get("integrated_lufs", 0.0),
-                true_peak_dbfs=result.get("true_peak_dbfs", 0.0),
-                momentary_lufs=result.get("momentary_lufs", result.get("integrated_lufs", 0.0)),
-                short_term_lufs=result.get("short_term_lufs", result.get("integrated_lufs", 0.0)),
+                integrated_lufs=result.get("integrated_lufs", -70.0),
+                true_peak_dbfs=result.get("true_peak_dbfs", result.get("peak_level_db", -120.0)),
+                momentary_lufs=result.get("momentary_lufs", result.get("integrated_lufs", -70.0)),
+                short_term_lufs=result.get("short_term_lufs", result.get("integrated_lufs", -70.0)),
                 loudness_range_lu=result.get("loudness_range_lu", 0.0),
-                rms_level_db=result.get("rms_level_db", 0.0),
-                peak_level_db=result.get("peak_level_db", 0.0),
+                rms_level_db=result.get("rms_level_db", -120.0),
+                peak_level_db=result.get("peak_level_db", -120.0),
                 dynamic_range_db=result.get("dynamic_range_db", 0.0),
                 crest_factor_db=result.get("crest_factor_db", 0.0),
                 clipping_detected=result.get("clipping_detected", False),
@@ -327,30 +328,37 @@ class TechnicalAnalysisEngine:
         """Parseia stderr do FFmpeg 9.1 com filtros encadeados (ebur128, astats, silencedetect)."""
         result: dict[str, Any] = {}
 
+        def _parse_num(raw: str, inf_floor: float = -120.0) -> float:
+            cleaned = raw.strip().lower()
+            if cleaned == "-inf":
+                return inf_floor
+            if cleaned in ("inf", "+inf"):
+                return 0.0
+            return float(cleaned)
+
         # --- EBU R128 ---
         # Summary block no FFmpeg 9.1 é indentado em múltiplas linhas após "Summary:"
-        num = r"-?\d+(?:\.\d+)?"
+        num = r"(?:-?inf|\+?inf|-?\d+(?:\.\d+)?)"
 
         m = re.search(rf"Integrated loudness:\s*I:\s*({num})\s+LUFS", output)
         if m:
-            result["integrated_lufs"] = float(m.group(1))
+            result["integrated_lufs"] = _parse_num(m.group(1), inf_floor=-70.0)
 
         m = re.search(rf"Loudness range:\s*LRA:\s*({num})\s+LU", output)
         if m:
-            result["loudness_range_lu"] = float(m.group(1))
+            result["loudness_range_lu"] = _parse_num(m.group(1), inf_floor=0.0)
 
         m = re.search(rf"True peak:\s*(?:Peak:\s*)?({num})\s+dBFS", output)
         if m:
-            result["true_peak_dbfs"] = float(m.group(1))
+            result["true_peak_dbfs"] = _parse_num(m.group(1), inf_floor=-120.0)
 
         # Momentary (M) e Short-term (S)
         m = re.search(rf"Momentary loudness:\s*M:\s*({num})\s+LUFS", output)
         if m:
-            result["momentary_lufs"] = float(m.group(1))
+            result["momentary_lufs"] = _parse_num(m.group(1), inf_floor=-70.0)
         else:
             m_vals = [
-                float(val)
-                for val in re.findall(rf"Parsed_ebur128_\d+.*?\bM:\s*({num})", output)
+                _parse_num(val, inf_floor=-70.0) for val in re.findall(rf"Parsed_ebur128_\d+.*?\bM:\s*({num})", output)
             ]
             valid_m = [v for v in m_vals if v > -120.0]
             if valid_m:
@@ -360,11 +368,10 @@ class TechnicalAnalysisEngine:
 
         m = re.search(rf"Short-term loudness:\s*S:\s*({num})\s+LUFS", output)
         if m:
-            result["short_term_lufs"] = float(m.group(1))
+            result["short_term_lufs"] = _parse_num(m.group(1), inf_floor=-70.0)
         else:
             s_vals = [
-                float(val)
-                for val in re.findall(rf"Parsed_ebur128_\d+.*?\bS:\s*({num})", output)
+                _parse_num(val, inf_floor=-70.0) for val in re.findall(rf"Parsed_ebur128_\d+.*?\bS:\s*({num})", output)
             ]
             valid_s = [v for v in s_vals if v > -120.0]
             if valid_s:
@@ -375,11 +382,11 @@ class TechnicalAnalysisEngine:
         # --- ASTATS ---
         m = re.search(rf"RMS level(?:\s+dB)?:\s*({num})(?:\s+dB)?", output)
         if m:
-            result["rms_level_db"] = float(m.group(1))
+            result["rms_level_db"] = _parse_num(m.group(1), inf_floor=-120.0)
 
         m = re.search(rf"Peak level(?:\s+dB)?:\s*({num})(?:\s+dB)?", output)
         if m:
-            result["peak_level_db"] = float(m.group(1))
+            result["peak_level_db"] = _parse_num(m.group(1), inf_floor=-120.0)
 
         # Clipping: formato explícito ou detecção real via Peak level dB >= 0 / Peak count no FFmpeg 9.1
         m = re.search(r"Clipping:\s*(\d+)", output)
@@ -388,9 +395,7 @@ class TechnicalAnalysisEngine:
         else:
             peak_db = result.get("peak_level_db")
             true_peak = result.get("true_peak_dbfs")
-            is_full_scale = (peak_db is not None and peak_db >= -0.01) or (
-                true_peak is not None and true_peak >= 0.0
-            )
+            is_full_scale = (peak_db is not None and peak_db >= -0.01) or (true_peak is not None and true_peak >= 0.0)
             if is_full_scale:
                 m_peak_cnt = re.search(r"(?:Abs )?Peak count:\s*(\d+(?:\.\d+)?)", output)
                 count = int(float(m_peak_cnt.group(1))) if m_peak_cnt else 1
@@ -400,23 +405,22 @@ class TechnicalAnalysisEngine:
 
         # Derived: Dynamic Range e Crest Factor
         if "rms_level_db" in result and "peak_level_db" in result:
-            result["dynamic_range_db"] = round(result["peak_level_db"] - result["rms_level_db"], 2)
-            result["crest_factor_db"] = round(result["peak_level_db"] - result["rms_level_db"], 2)
+            dr = round(max(0.0, result["peak_level_db"] - result["rms_level_db"]), 2)
+            result["dynamic_range_db"] = dr
+            result["crest_factor_db"] = dr
 
         result["clipping_detected"] = result.get("clipping_count", 0) > 0
 
         # --- SILENCEDETECT ---
+        sil_num = r"-?\d+(?:\.\d+)?"
         silence_starts = [
-            float(m.group(1)) * 1000
-            for m in re.finditer(rf"silencedetect.*?silence_start:\s*({num})", output)
+            float(m.group(1)) * 1000 for m in re.finditer(rf"silencedetect.*?silence_start:\s*({sil_num})", output)
         ]
         silence_ends = [
-            float(m.group(1)) * 1000
-            for m in re.finditer(rf"silencedetect.*?silence_end:\s*({num})", output)
+            float(m.group(1)) * 1000 for m in re.finditer(rf"silencedetect.*?silence_end:\s*({num})", output)
         ]
         silence_durations = [
-            float(m.group(1)) * 1000
-            for m in re.finditer(rf"silencedetect.*?silence_duration:\s*({num})", output)
+            float(m.group(1)) * 1000 for m in re.finditer(rf"silencedetect.*?silence_duration:\s*({num})", output)
         ]
 
         if silence_starts:
@@ -429,9 +433,7 @@ class TechnicalAnalysisEngine:
         return result
 
     # --- Pipeline completo: probe + analyze + persist ---
-    async def analyze_and_persist(
-        self, track: UnifiedTrack, session: Session, force: bool = False
-    ) -> bool:
+    async def analyze_and_persist(self, track: UnifiedTrack, session: Session, force: bool = False) -> bool:
         """Analisa arquivo local e persiste resultados no UnifiedTrack"""
         if not track.local_path:
             return False
@@ -484,9 +486,7 @@ class TechnicalAnalysisEngine:
 
                 # Quality warning se clipping detectado
                 if analysis.clipping_detected:
-                    track.quality_warning = (
-                        f"Clipping detectado ({analysis.clipping_count} samples)"
-                    )
+                    track.quality_warning = f"Clipping detectado ({analysis.clipping_count} samples)"
                 elif track.quality_warning and "Clipping" in str(track.quality_warning):
                     track.quality_warning = None
             else:
@@ -494,8 +494,8 @@ class TechnicalAnalysisEngine:
                 track.quality_warning = "Falha na análise de áudio via FFmpeg"
 
             track.analysis_version = 1
-            track.analyzed_at = datetime.now(timezone.utc)
-            track.updated_at = datetime.now(timezone.utc)
+            track.analyzed_at = datetime.now(UTC)
+            track.updated_at = datetime.now(UTC)
 
             session.add(track)
             session.commit()
@@ -507,7 +507,7 @@ class TechnicalAnalysisEngine:
     async def analyze_library(
         self,
         session_factory: Callable[[], Session],
-        progress_callback: Optional[Callable[[int, int, str], Any]] = None,
+        progress_callback: Callable[[int, int, str], Any] | None = None,
         force: bool = False,
         batch_size: int = 50,
     ) -> dict[str, int]:
@@ -516,9 +516,7 @@ class TechnicalAnalysisEngine:
 
         # Buscar IDs dos tracks para processar (sessão curta)
         with session_factory() as session:
-            track_ids = session.exec(
-                select(UnifiedTrack.id).where(UnifiedTrack.local_path.is_not(None))
-            ).all()
+            track_ids = session.exec(select(UnifiedTrack.id).where(UnifiedTrack.local_path.is_not(None))).all()
 
         total = len(track_ids)
 

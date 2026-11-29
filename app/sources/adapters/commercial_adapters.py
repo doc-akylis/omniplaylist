@@ -1,8 +1,10 @@
-from typing import Any, Optional
+from typing import Any
+
 import httpx
 
 from app.config import get_settings
 from app.core.matcher import TrackMatcher
+from app.core.security import build_safe_async_client
 from app.sources.base import (
     DownloadPermission,
     FormatOption,
@@ -34,7 +36,11 @@ class _BaseCommercialDeliveryAdapter(ProviderAdapter):
                 "status": "requires_credentials",
                 "detail": f"Contrato B2B / credenciais pendentes: {', '.join(missing)}",
             }
-        return {"ok": True, "status": "configured", "detail": "Credenciais comerciais configuradas (requer aprovação explícita antes de cobrança)."}
+        return {
+            "ok": True,
+            "status": "configured",
+            "detail": "Credenciais comerciais configuradas (requer aprovação explícita antes de cobrança).",
+        }
 
 
 class SevenDigitalMassiveMusicAdapter(_BaseCommercialDeliveryAdapter):
@@ -45,10 +51,10 @@ class SevenDigitalMassiveMusicAdapter(_BaseCommercialDeliveryAdapter):
 
     def __init__(
         self,
-        api_key: Optional[str] = None,
-        api_secret: Optional[str] = None,
+        api_key: str | None = None,
+        api_secret: str | None = None,
         timeout: float = 8.0,
-        transport: Optional[httpx.AsyncBaseTransport] = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         cfg = get_settings()
         self.api_key = api_key if api_key is not None else cfg.SEVENDIGITAL_API_KEY
@@ -89,27 +95,27 @@ class SevenDigitalMassiveMusicAdapter(_BaseCommercialDeliveryAdapter):
     ) -> list[NormalizedTrackResult]:
         if not self.is_configured() or not query.strip():
             return []
-        kwargs: dict[str, Any] = {"timeout": self.timeout}
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-
         results: list[NormalizedTrackResult] = []
-        async with httpx.AsyncClient(**kwargs) as client:
+        async with build_safe_async_client(timeout=self.timeout, transport=self._transport) as client:
             resp = await client.get(
                 f"{self.BASE_URL}/track/search",
-                params={"q": query.strip(), "oauth_consumer_key": self.api_key.strip(), "pagesize": limit},
+                params={
+                    "q": query.strip(),
+                    "oauth_consumer_key": self.api_key.strip(),
+                    "pagesize": limit,
+                },
                 headers={"Accept": "application/json"},
             )
             if resp.status_code != 200:
                 return []
-            items = (((resp.json().get("searchResults") or {}).get("searchResult")) or [])
+            items = ((resp.json().get("searchResults") or {}).get("searchResult")) or []
             for row in items[:limit]:
                 trk = row.get("track") or row
                 tid = str(trk.get("id") or "")
                 title = str(trk.get("title") or "Unknown")
                 artist = str(((trk.get("artist") or {}).get("name")) or "Unknown Artist")
                 price_info = (trk.get("price") or {}).get("formattedPrice") or "Sob contrato/compra"
-                dl_url = trk.get("downloadUrl")
+                dl_url = trk.get("downloadUrl") or trk.get("download_url")
                 results.append(
                     NormalizedTrackResult(
                         provider_id=self.provider_id,
@@ -134,7 +140,12 @@ class SevenDigitalMassiveMusicAdapter(_BaseCommercialDeliveryAdapter):
                             reason="Entrega comercial licenciada; exige aprovação explícita antes da compra.",
                         ),
                         formats=[
-                            FormatOption(codec="flac", container="flac", is_lossless=True, download_url=dl_url)
+                            FormatOption(
+                                codec="flac",
+                                container="flac",
+                                is_lossless=True,
+                                download_url=dl_url,
+                            )
                         ]
                         if dl_url
                         else [],
@@ -155,9 +166,9 @@ class TheRightsFoundryAdapter(_BaseCommercialDeliveryAdapter):
 
     def __init__(
         self,
-        api_key: Optional[str] = None,
+        api_key: str | None = None,
         timeout: float = 8.0,
-        transport: Optional[httpx.AsyncBaseTransport] = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.api_key = api_key if api_key is not None else get_settings().RIGHTS_FOUNDRY_API_KEY
         self.timeout = timeout
@@ -189,15 +200,12 @@ class TheRightsFoundryAdapter(_BaseCommercialDeliveryAdapter):
     ) -> list[NormalizedTrackResult]:
         if not self.is_configured() or not query.strip():
             return []
-        kwargs: dict[str, Any] = {
-            "timeout": self.timeout,
-            "headers": {"Authorization": f"Bearer {self.api_key.strip()}"},
-        }
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-
         results: list[NormalizedTrackResult] = []
-        async with httpx.AsyncClient(**kwargs) as client:
+        async with build_safe_async_client(
+            timeout=self.timeout,
+            headers={"Authorization": f"Bearer {self.api_key.strip()}"},
+            transport=self._transport,
+        ) as client:
             resp = await client.get(f"{self.BASE_URL}/tracks/search", params={"q": query.strip(), "limit": limit})
             if resp.status_code != 200:
                 return []
@@ -226,7 +234,16 @@ class TheRightsFoundryAdapter(_BaseCommercialDeliveryAdapter):
                             license_name="The Rights Foundry Master/Sync License",
                             reason="Entrega comercial B2B; requer aprovação explícita do usuário.",
                         ),
-                        formats=[FormatOption(codec="wav", container="wav", bit_depth=24, sample_rate_hz=48000, is_lossless=True, download_url=dl_url)]
+                        formats=[
+                            FormatOption(
+                                codec="wav",
+                                container="wav",
+                                bit_depth=24,
+                                sample_rate_hz=48000,
+                                is_lossless=True,
+                                download_url=dl_url,
+                            )
+                        ]
                         if dl_url
                         else [],
                         declared_codec="wav",
@@ -248,10 +265,10 @@ class QobuzPartnerAdapter(_BaseCommercialDeliveryAdapter):
 
     def __init__(
         self,
-        app_id: Optional[str] = None,
-        user_token: Optional[str] = None,
+        app_id: str | None = None,
+        user_token: str | None = None,
         timeout: float = 8.0,
-        transport: Optional[httpx.AsyncBaseTransport] = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         cfg = get_settings()
         self.app_id = app_id if app_id is not None else cfg.QOBUZ_APP_ID
@@ -283,7 +300,9 @@ class QobuzPartnerAdapter(_BaseCommercialDeliveryAdapter):
             formats=["FLAC 24-bit/192kHz", "FLAC 16-bit/44.1kHz"],
             rate_limit_info="Parceria oficial Qobuz obrigatória.",
             cost_info="Pago / Compra Hi-Res ou Parceria Comercial",
-            restrictions="Qobuz não possui API pública de download gratuito; exige parceria oficial e compra autorizada.",
+            restrictions=(
+                "Qobuz não possui API pública de download gratuito; exige parceria oficial e compra autorizada."
+            ),
         )
 
     async def search_tracks(
@@ -291,15 +310,12 @@ class QobuzPartnerAdapter(_BaseCommercialDeliveryAdapter):
     ) -> list[NormalizedTrackResult]:
         if not self.is_configured() or not query.strip():
             return []
-        kwargs: dict[str, Any] = {
-            "timeout": self.timeout,
-            "headers": {"X-App-Id": self.app_id.strip(), "X-User-Auth-Token": self.user_token.strip()},
-        }
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-
         results: list[NormalizedTrackResult] = []
-        async with httpx.AsyncClient(**kwargs) as client:
+        async with build_safe_async_client(
+            timeout=self.timeout,
+            headers={"X-App-Id": self.app_id.strip(), "X-User-Auth-Token": self.user_token.strip()},
+            transport=self._transport,
+        ) as client:
             resp = await client.get(f"{self.BASE_URL}/track/search", params={"query": query.strip(), "limit": limit})
             if resp.status_code != 200:
                 return []

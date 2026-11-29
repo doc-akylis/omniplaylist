@@ -1,7 +1,8 @@
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
+
 from mutagen.easyid3 import EasyID3
 from sqlmodel import Session
 
@@ -14,21 +15,21 @@ class MetadataDiff:
 
     track_id: int
     title_old: str
-    title_new: Optional[str]
+    title_new: str | None
     artist_old: str
-    artist_new: Optional[str]
-    album_old: Optional[str]
-    album_new: Optional[str]
+    artist_new: str | None
+    album_old: str | None
+    album_new: str | None
     genre_old: str
-    genre_new: Optional[str]
-    year_old: Optional[int]
-    year_new: Optional[int]
-    track_number_old: Optional[int]
-    track_number_new: Optional[int]
-    bpm_old: Optional[float]
-    bpm_new: Optional[float]
-    key_old: Optional[str]
-    key_new: Optional[str]
+    genre_new: str | None
+    year_old: int | None
+    year_new: int | None
+    track_number_old: int | None
+    track_number_new: int | None
+    bpm_old: float | None
+    bpm_new: float | None
+    key_old: str | None
+    key_new: str | None
 
 
 class MetadataEditorEngine:
@@ -40,12 +41,12 @@ class MetadataEditorEngine:
     def preview_batch_changes(
         self,
         tracks: list[UnifiedTrack],
-        artist: Optional[str] = None,
-        album: Optional[str] = None,
-        genre: Optional[str] = None,
-        year: Optional[int] = None,
-        bpm: Optional[float] = None,
-        key: Optional[str] = None,
+        artist: str | None = None,
+        album: str | None = None,
+        genre: str | None = None,
+        year: int | None = None,
+        bpm: float | None = None,
+        key: str | None = None,
     ) -> list[MetadataDiff]:
         """Compute diff preview before writing to database and ID3 tags."""
         diffs = []
@@ -76,30 +77,32 @@ class MetadataEditorEngine:
         self,
         tracks: list[UnifiedTrack],
         session: Session,
-        artist: Optional[str] = None,
-        album: Optional[str] = None,
-        genre: Optional[str] = None,
-        year: Optional[int] = None,
-        bpm: Optional[float] = None,
-        key: Optional[str] = None,
+        artist: str | None = None,
+        album: str | None = None,
+        genre: str | None = None,
+        year: int | None = None,
+        bpm: float | None = None,
+        key: str | None = None,
         update_files_on_disk: bool = True,
     ) -> str:
         """Apply batch changes to database and physical ID3 tags, storing backup snapshot."""
-        backup_id = f"backup_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
+        backup_id = f"backup_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}"
         snapshot = []
 
         for t in tracks:
             # Save original snapshot for undo
-            snapshot.append({
-                "id": t.id,
-                "title": t.title,
-                "artist": t.artist,
-                "album": t.album,
-                "genres_raw": t.genres_raw,
-                "release_year": t.release_year,
-                "bpm": t.bpm,
-                "key": t.key,
-            })
+            snapshot.append(
+                {
+                    "id": t.id,
+                    "title": t.title,
+                    "artist": t.artist,
+                    "album": t.album,
+                    "genres_raw": t.genres_raw,
+                    "release_year": t.release_year,
+                    "bpm": t.bpm,
+                    "key": t.key,
+                }
+            )
 
             # Update DB model
             if artist is not None:

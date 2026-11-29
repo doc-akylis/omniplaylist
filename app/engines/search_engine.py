@@ -1,6 +1,4 @@
-from dataclasses import dataclass, field
-from typing import Any, Optional
-from sqlmodel import Session, select
+from dataclasses import dataclass
 
 from app.core.models import UnifiedTrack
 
@@ -9,28 +7,26 @@ from app.core.models import UnifiedTrack
 class SearchQueryCriteria:
     """Multi-parameter filter criteria for global catalog queries."""
 
-    text_query: Optional[str] = None
-    artist: Optional[str] = None
-    album: Optional[str] = None
-    genre: Optional[str] = None
-    min_year: Optional[int] = None
-    max_year: Optional[int] = None
-    min_bpm: Optional[float] = None
-    max_bpm: Optional[float] = None
-    key: Optional[str] = None
-    isrc: Optional[str] = None
-    codec: Optional[str] = None
-    min_bitrate: Optional[int] = None
+    text_query: str | None = None
+    artist: str | None = None
+    album: str | None = None
+    genre: str | None = None
+    min_year: int | None = None
+    max_year: int | None = None
+    min_bpm: float | None = None
+    max_bpm: float | None = None
+    key: str | None = None
+    isrc: str | None = None
+    codec: str | None = None
+    min_bitrate: int | None = None
     only_offline: bool = False
-    provider: Optional[str] = None  # "spotify", "deezer", "ytmusic"
+    provider: str | None = None  # "spotify", "deezer", "ytmusic"
 
 
 class GlobalSearchEngine:
     """Multi-dimensional search engine querying memory cache or database."""
 
-    def filter_tracks(
-        self, tracks: list[UnifiedTrack], criteria: SearchQueryCriteria
-    ) -> list[UnifiedTrack]:
+    def filter_tracks(self, tracks: list[UnifiedTrack], criteria: SearchQueryCriteria) -> list[UnifiedTrack]:
         """Apply combined filter query to track list."""
         filtered = []
 

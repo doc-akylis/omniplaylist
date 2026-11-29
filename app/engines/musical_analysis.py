@@ -2,9 +2,9 @@ import asyncio
 import json
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import librosa
 import numpy as np
@@ -72,7 +72,7 @@ class MusicalAnalysisEngine:
     def __init__(self, max_concurrent: int = 2):
         self._semaphore = asyncio.Semaphore(max_concurrent)
 
-    async def analyze_audio(self, file_path: Path) -> Optional[MusicalAnalysisResult]:
+    async def analyze_audio(self, file_path: Path) -> MusicalAnalysisResult | None:
         """Run CPU-bound librosa extraction in a worker thread without blocking the event loop."""
         if not file_path.exists():
             return None
@@ -80,7 +80,7 @@ class MusicalAnalysisEngine:
         async with self._semaphore:
             return await asyncio.to_thread(self._extract_sync, file_path)
 
-    def _extract_sync(self, file_path: Path) -> Optional[MusicalAnalysisResult]:
+    def _extract_sync(self, file_path: Path) -> MusicalAnalysisResult | None:
         """Synchronous CPU-bound feature extraction executed inside a worker thread."""
         try:
             y, sr = librosa.load(str(file_path), sr=self.TARGET_SR, mono=True)
@@ -125,21 +125,13 @@ class MusicalAnalysisEngine:
             confidence=overall_confidence,
         )
 
-    def _extract_rhythm(
-        self, onset_env: np.ndarray, sr: int
-    ) -> tuple[float, float, BeatgridData]:
+    def _extract_rhythm(self, onset_env: np.ndarray, sr: int) -> tuple[float, float, BeatgridData]:
         """Extract average BPM, tempo stability (0-1) and 4/4 beatgrid."""
-        tempo, beat_frames = librosa.beat.beat_track(
-            onset_envelope=onset_env, sr=sr, units="frames"
-        )
+        tempo, beat_frames = librosa.beat.beat_track(onset_envelope=onset_env, sr=sr, units="frames")
         bpm_val = float(np.atleast_1d(tempo)[0]) if np.size(tempo) > 0 else 0.0
         bpm_val = round(bpm_val, 2)
 
-        beat_times = (
-            librosa.frames_to_time(beat_frames, sr=sr).tolist()
-            if len(beat_frames) > 0
-            else []
-        )
+        beat_times = librosa.frames_to_time(beat_frames, sr=sr).tolist() if len(beat_frames) > 0 else []
         beats_sec = [round(float(t), 3) for t in beat_times]
 
         # Estimate local tempo stability from inter-beat intervals
@@ -158,10 +150,7 @@ class MusicalAnalysisEngine:
         downbeats_sec: list[float] = []
         if len(beat_frames) > 0:
             first_bar_len = min(4, len(beat_frames))
-            strengths = [
-                float(onset_env[min(int(f), len(onset_env) - 1)])
-                for f in beat_frames[:first_bar_len]
-            ]
+            strengths = [float(onset_env[min(int(f), len(onset_env) - 1)]) for f in beat_frames[:first_bar_len]]
             offset = int(np.argmax(strengths))
             downbeats_sec = beats_sec[offset::4]
 
@@ -218,9 +207,7 @@ class MusicalAnalysisEngine:
 
         return round(float(np.clip(0.7 * rms_norm + 0.3 * onset_norm, 0.0, 1.0)), 3)
 
-    def _estimate_danceability(
-        self, bpm: float, bpm_stability: float, onset_env: np.ndarray
-    ) -> float:
+    def _estimate_danceability(self, bpm: float, bpm_stability: float, onset_env: np.ndarray) -> float:
         """Algorithmic danceability estimate (0.0-1.0) from tempo, stability and pulse clarity."""
         # Dance-floor sweet spot centered around ~120 BPM
         tempo_score = float(np.exp(-((bpm - 120.0) ** 2) / (2.0 * 35.0**2))) if bpm > 0 else 0.0
@@ -235,9 +222,7 @@ class MusicalAnalysisEngine:
         score = 0.45 * bpm_stability + 0.30 * pulse_clarity + 0.25 * tempo_score
         return round(float(np.clip(score, 0.0, 1.0)), 3)
 
-    def _segment_structure(
-        self, y: np.ndarray, sr: int, rms: np.ndarray, duration_sec: float
-    ) -> list[MusicalSection]:
+    def _segment_structure(self, y: np.ndarray, sr: int, rms: np.ndarray, duration_sec: float) -> list[MusicalSection]:
         """Segment track into structural sections using MFCC novelty boundaries."""
         mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=13)
         mfcc_diff = np.linalg.norm(np.diff(mfcc, axis=1), axis=0) if mfcc.shape[1] > 1 else np.zeros(1)
@@ -305,9 +290,7 @@ class MusicalAnalysisEngine:
 
         return sections
 
-    async def analyze_and_persist(
-        self, track: UnifiedTrack, session: Session, force: bool = False
-    ) -> bool:
+    async def analyze_and_persist(self, track: UnifiedTrack, session: Session, force: bool = False) -> bool:
         """Analyze a track's local audio file and persist musical metrics to SQLite."""
         if not track.local_path:
             return False
@@ -332,8 +315,8 @@ class MusicalAnalysisEngine:
         track.beatgrid_json = json.dumps(asdict(result.beatgrid))
         track.sections_json = json.dumps([asdict(s) for s in result.sections])
         track.musical_analysis_confidence = result.confidence
-        track.musical_analyzed_at = datetime.now(timezone.utc)
-        track.updated_at = datetime.now(timezone.utc)
+        track.musical_analyzed_at = datetime.now(UTC)
+        track.updated_at = datetime.now(UTC)
 
         session.add(track)
         session.commit()
@@ -343,7 +326,7 @@ class MusicalAnalysisEngine:
     async def analyze_library(
         self,
         session_factory: Callable[[], Session],
-        progress_callback: Optional[Callable[[int, int, str], Any]] = None,
+        progress_callback: Callable[[int, int, str], Any] | None = None,
         force: bool = False,
         batch_size: int = 20,
     ) -> dict[str, int]:
@@ -351,9 +334,7 @@ class MusicalAnalysisEngine:
         stats = {"analyzed": 0, "skipped": 0, "errors": 0}
 
         with session_factory() as session:
-            track_ids = session.exec(
-                select(UnifiedTrack.id).where(UnifiedTrack.local_path.is_not(None))
-            ).all()
+            track_ids = session.exec(select(UnifiedTrack.id).where(UnifiedTrack.local_path.is_not(None))).all()
 
         total = len(track_ids)
         for i in range(0, total, batch_size):

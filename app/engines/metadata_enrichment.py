@@ -1,7 +1,8 @@
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
+
 from sqlmodel import Session, select
 
 from app.core.models import UnifiedTrack
@@ -27,13 +28,13 @@ class MetadataEnrichmentEngine:
 
     def __init__(
         self,
-        musicbrainz: Optional[MusicBrainzProvider] = None,
-        itunes: Optional[ITunesProvider] = None,
-        deezer: Optional[DeezerProvider] = None,
-        lyrics: Optional[LyricsEngine] = None,
-        acoustid: Optional[AcoustIDProvider] = None,
-        lastfm: Optional[LastFMProvider] = None,
-        listenbrainz: Optional[ListenBrainzProvider] = None,
+        musicbrainz: MusicBrainzProvider | None = None,
+        itunes: ITunesProvider | None = None,
+        deezer: DeezerProvider | None = None,
+        lyrics: LyricsEngine | None = None,
+        acoustid: AcoustIDProvider | None = None,
+        lastfm: LastFMProvider | None = None,
+        listenbrainz: ListenBrainzProvider | None = None,
     ):
         self.musicbrainz = musicbrainz or MusicBrainzProvider()
         self.itunes = itunes or ITunesProvider()
@@ -101,10 +102,7 @@ class MetadataEnrichmentEngine:
 
         # 3a. Fallback: iTunes Search API (HD cover, preview, year, genre)
         needs_catalog_fallback = (
-            not track.hd_cover_url
-            or not track.preview_url
-            or not track.release_year
-            or not track.album
+            not track.hd_cover_url or not track.preview_url or not track.release_year or not track.album
         )
         if needs_catalog_fallback and (track.artist or track.title):
             it_match = await self.itunes.search_track(track.artist, track.title)
@@ -125,10 +123,7 @@ class MetadataEnrichmentEngine:
 
         # 3b. Fallback: Deezer API (ISRC, HD cover, preview, release_year)
         needs_deezer_fallback = (
-            not track.hd_cover_url
-            or not track.preview_url
-            or not track.isrc
-            or not track.release_year
+            not track.hd_cover_url or not track.preview_url or not track.isrc or not track.release_year
         )
         if needs_deezer_fallback and (track.artist or track.title):
             dz_results = await self.deezer.search_tracks(f"{track.artist} {track.title}".strip(), limit=1)
@@ -172,13 +167,11 @@ class MetadataEnrichmentEngine:
                     track.genres_raw = ", ".join(tags[:4])
 
         if self.listenbrainz.is_configured() and track.musicbrainz_recording_id:
-            similar_lb = await self.listenbrainz.get_similar_recordings(
-                track.musicbrainz_recording_id, limit=5
-            )
+            similar_lb = await self.listenbrainz.get_similar_recordings(track.musicbrainz_recording_id, limit=5)
             if similar_lb:
                 sources_used.append("listenbrainz")
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         track.metadata_enriched_at = now
         track.updated_at = now
         session.add(track)

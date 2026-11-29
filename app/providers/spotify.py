@@ -1,6 +1,8 @@
-from typing import Any, Optional
+from typing import Any
+
 import spotipy
 from spotipy.oauth2 import SpotifyOAuth
+
 from app.config import get_settings
 from app.core.models import UnifiedTrack
 from app.providers.base import BaseMusicProvider
@@ -13,7 +15,7 @@ class SpotifyProvider(BaseMusicProvider):
 
     def __init__(self):
         self.settings = get_settings()
-        self.client: Optional[spotipy.Spotify] = None
+        self.client: spotipy.Spotify | None = None
 
     async def authenticate(self) -> bool:
         """Initialize Spotipy client with OAuth credentials."""
@@ -77,9 +79,7 @@ class SpotifyProvider(BaseMusicProvider):
 
         return tracks
 
-    async def create_playlist(
-        self, name: str, tracks: list[UnifiedTrack], description: str = ""
-    ) -> str:
+    async def create_playlist(self, name: str, tracks: list[UnifiedTrack], description: str = "") -> str:
         """Create a new playlist in Spotify and add tracks."""
         if not self.client:
             await self.authenticate()
@@ -87,21 +87,17 @@ class SpotifyProvider(BaseMusicProvider):
             raise RuntimeError("Spotify client is not authenticated")
 
         user_id = self.client.me()["id"]
-        playlist = self.client.user_playlist_create(
-            user=user_id, name=name, public=False, description=description
-        )
+        playlist = self.client.user_playlist_create(user=user_id, name=name, public=False, description=description)
         playlist_id = playlist["id"]
 
-        track_uris = [
-            f"spotify:track:{t.spotify_id}" for t in tracks if t.spotify_id
-        ]
+        track_uris = [f"spotify:track:{t.spotify_id}" for t in tracks if t.spotify_id]
         # Spotipy accepts at most 100 tracks per batch
         for i in range(0, len(track_uris), 100):
             self.client.playlist_add_items(playlist_id, track_uris[i : i + 100])
 
         return playlist_id
 
-    async def get_track(self, track_id: str) -> Optional[UnifiedTrack]:
+    async def get_track(self, track_id: str) -> UnifiedTrack | None:
         """Get track by Spotify ID."""
         if not self.client:
             await self.authenticate()

@@ -1,8 +1,10 @@
-from typing import Any, Optional
+from typing import Any
+
 import httpx
 
 from app.config import get_settings
 from app.core.matcher import TrackMatcher
+from app.core.security import build_safe_async_client
 from app.providers.rate_limiter import AsyncRateLimiter
 from app.sources.base import (
     DownloadPermission,
@@ -23,10 +25,10 @@ class SoundCloudAdapter(ProviderAdapter):
 
     def __init__(
         self,
-        client_id: Optional[str] = None,
+        client_id: str | None = None,
         timeout: float = 8.0,
-        rate_limiter: Optional[AsyncRateLimiter] = None,
-        transport: Optional[httpx.AsyncBaseTransport] = None,
+        rate_limiter: AsyncRateLimiter | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.client_id = client_id if client_id is not None else get_settings().SOUNDCLOUD_CLIENT_ID
         self.timeout = timeout
@@ -55,10 +57,7 @@ class SoundCloudAdapter(ProviderAdapter):
         )
 
     def _build_client(self) -> httpx.AsyncClient:
-        kwargs: dict[str, Any] = {"timeout": self.timeout}
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-        return httpx.AsyncClient(**kwargs)
+        return build_safe_async_client(timeout=self.timeout, transport=self._transport)
 
     async def search_tracks(
         self, query: str, limit: int = 10, search_type: str = "track"
@@ -99,7 +98,14 @@ class SoundCloudAdapter(ProviderAdapter):
                         license_name=str(item.get("license") or "SoundCloud Creator Download"),
                         reason="downloadable=true e download_url confirmados.",
                     )
-                    fmts = [FormatOption(codec=orig_fmt, container=orig_fmt, is_lossless=is_lossless, download_url=dl_url)]
+                    fmts = [
+                        FormatOption(
+                            codec=orig_fmt,
+                            container=orig_fmt,
+                            is_lossless=is_lossless,
+                            download_url=dl_url,
+                        )
+                    ]
                 else:
                     perm = DownloadPermission(
                         status=PermissionStatus.STREAMING_ONLY,
@@ -127,7 +133,9 @@ class SoundCloudAdapter(ProviderAdapter):
                         permission=perm,
                         formats=fmts,
                         declared_codec=orig_fmt if (is_dl and dl_url) else None,
-                        origin_classification="LOSSLESS_SOURCE" if (is_dl and is_lossless) else ("LOSSY_SOURCE" if is_dl else "UNKNOWN_SOURCE"),
+                        origin_classification="LOSSLESS_SOURCE"
+                        if (is_dl and is_lossless)
+                        else ("LOSSY_SOURCE" if is_dl else "UNKNOWN_SOURCE"),
                         license_info=str(item.get("license") or "SoundCloud"),
                         raw_metadata={"id": tid, "downloadable": is_dl},
                     )
@@ -136,11 +144,22 @@ class SoundCloudAdapter(ProviderAdapter):
 
     async def health_check(self) -> dict[str, Any]:
         if not self.is_configured():
-            return {"ok": False, "status": "requires_credentials", "detail": "Configure SOUNDCLOUD_CLIENT_ID"}
+            return {
+                "ok": False,
+                "status": "requires_credentials",
+                "detail": "Configure SOUNDCLOUD_CLIENT_ID",
+            }
         try:
             async with self._build_client() as client:
-                r = await client.get(f"{self.BASE_URL}/tracks", params={"q": "test", "limit": 1, "client_id": self.client_id.strip()})
+                r = await client.get(
+                    f"{self.BASE_URL}/tracks",
+                    params={"q": "test", "limit": 1, "client_id": self.client_id.strip()},
+                )
                 ok = r.status_code == 200
-                return {"ok": ok, "status": "active" if ok else f"http_{r.status_code}", "detail": "SoundCloud API acessível"}
+                return {
+                    "ok": ok,
+                    "status": "active" if ok else f"http_{r.status_code}",
+                    "detail": "SoundCloud API acessível",
+                }
         except Exception as e:
             return {"ok": False, "status": "unreachable", "detail": str(e)}

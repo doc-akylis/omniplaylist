@@ -1,19 +1,22 @@
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
+
 import httpx
+
+from app.core.security import build_safe_async_client
 
 
 @dataclass
 class ITunesMatch:
     """Metadata and media links returned by iTunes Search API."""
 
-    title: Optional[str] = None
-    artist: Optional[str] = None
-    album: Optional[str] = None
-    hd_cover_url: Optional[str] = None
-    preview_url: Optional[str] = None
-    release_year: Optional[int] = None
-    genre: Optional[str] = None
+    title: str | None = None
+    artist: str | None = None
+    album: str | None = None
+    hd_cover_url: str | None = None
+    preview_url: str | None = None
+    release_year: int | None = None
+    genre: str | None = None
 
 
 class ITunesProvider:
@@ -24,16 +27,13 @@ class ITunesProvider:
     def __init__(
         self,
         timeout: float = 8.0,
-        transport: Optional[httpx.AsyncBaseTransport] = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.timeout = timeout
         self._transport = transport
 
-    def _build_client(self) -> httpx.AsyncClient:
-        kwargs: dict[str, Any] = {"timeout": self.timeout}
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-        return httpx.AsyncClient(**kwargs)
+    def _build_client(self) -> Any:
+        return build_safe_async_client(timeout=self.timeout, transport=self._transport)
 
     async def search_tracks(self, query: str, limit: int = 10) -> list[ITunesMatch]:
         """Search iTunes for multiple tracks and return HD covers, previews, and release years."""
@@ -75,7 +75,7 @@ class ITunesProvider:
                 print(f"[ITunesProvider] Search error for '{term}': {e}")
         return []
 
-    async def search_track(self, artist: str, title: str) -> Optional[ITunesMatch]:
+    async def search_track(self, artist: str, title: str) -> ITunesMatch | None:
         """Search iTunes for a single best-matching track."""
         term = f"{artist} {title}".strip()
         matches = await self.search_tracks(term, limit=3)

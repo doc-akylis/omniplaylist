@@ -1,8 +1,10 @@
-from typing import Any, Optional
+from typing import Any
+
 import httpx
 
 from app.config import get_settings
 from app.core.matcher import TrackMatcher
+from app.core.security import build_safe_async_client
 from app.providers.deezer import DeezerProvider
 from app.providers.itunes import ITunesProvider
 from app.providers.musicbrainz import MusicBrainzProvider
@@ -22,7 +24,7 @@ class ITunesDiscoveryAdapter(ProviderAdapter):
 
     provider_id = "itunes"
 
-    def __init__(self, transport: Optional[httpx.AsyncBaseTransport] = None):
+    def __init__(self, transport: httpx.AsyncBaseTransport | None = None):
         self._provider = ITunesProvider(transport=transport)
 
     def capabilities(self) -> ProviderCapabilities:
@@ -80,7 +82,11 @@ class ITunesDiscoveryAdapter(ProviderAdapter):
         return out
 
     async def health_check(self) -> dict[str, Any]:
-        return {"ok": True, "status": "active", "detail": "iTunes Search API pública pronta (apenas prévia 30s)"}
+        return {
+            "ok": True,
+            "status": "active",
+            "detail": "iTunes Search API pública pronta (apenas prévia 30s)",
+        }
 
 
 class DeezerDiscoveryAdapter(ProviderAdapter):
@@ -88,7 +94,7 @@ class DeezerDiscoveryAdapter(ProviderAdapter):
 
     provider_id = "deezer"
 
-    def __init__(self, transport: Optional[httpx.AsyncBaseTransport] = None):
+    def __init__(self, transport: httpx.AsyncBaseTransport | None = None):
         self._provider = DeezerProvider(transport=transport)
 
     def capabilities(self) -> ProviderCapabilities:
@@ -146,7 +152,11 @@ class DeezerDiscoveryAdapter(ProviderAdapter):
         return out
 
     async def health_check(self) -> dict[str, Any]:
-        return {"ok": True, "status": "active", "detail": "Deezer API pública pronta (descoberta + prévia 30s)"}
+        return {
+            "ok": True,
+            "status": "active",
+            "detail": "Deezer API pública pronta (descoberta + prévia 30s)",
+        }
 
 
 class MusicBrainzDiscoveryAdapter(ProviderAdapter):
@@ -154,7 +164,11 @@ class MusicBrainzDiscoveryAdapter(ProviderAdapter):
 
     provider_id = "musicbrainz"
 
-    def __init__(self, transport: Optional[httpx.AsyncBaseTransport] = None, rate_limiter: Optional[AsyncRateLimiter] = None):
+    def __init__(
+        self,
+        transport: httpx.AsyncBaseTransport | None = None,
+        rate_limiter: AsyncRateLimiter | None = None,
+    ):
         self._provider = MusicBrainzProvider(transport=transport, rate_limiter=rate_limiter)
 
     def capabilities(self) -> ProviderCapabilities:
@@ -211,7 +225,11 @@ class MusicBrainzDiscoveryAdapter(ProviderAdapter):
         return out
 
     async def health_check(self) -> dict[str, Any]:
-        return {"ok": True, "status": "active", "detail": "MusicBrainz WS2 ativo (1 req/s + User-Agent)"}
+        return {
+            "ok": True,
+            "status": "active",
+            "detail": "MusicBrainz WS2 ativo (1 req/s + User-Agent)",
+        }
 
 
 class DiscogsDiscoveryAdapter(ProviderAdapter):
@@ -223,10 +241,10 @@ class DiscogsDiscoveryAdapter(ProviderAdapter):
 
     def __init__(
         self,
-        token: Optional[str] = None,
+        token: str | None = None,
         timeout: float = 8.0,
-        rate_limiter: Optional[AsyncRateLimiter] = None,
-        transport: Optional[httpx.AsyncBaseTransport] = None,
+        rate_limiter: AsyncRateLimiter | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.token = token if token is not None else get_settings().DISCOGS_TOKEN
         self.timeout = timeout
@@ -262,18 +280,15 @@ class DiscogsDiscoveryAdapter(ProviderAdapter):
         if not self.is_configured() or not query.strip():
             return []
         await self._rate_limiter.acquire()
-        kwargs: dict[str, Any] = {
-            "timeout": self.timeout,
-            "headers": {
+        results: list[NormalizedTrackResult] = []
+        async with build_safe_async_client(
+            timeout=self.timeout,
+            headers={
                 "User-Agent": self.USER_AGENT,
                 "Authorization": f"Discogs token={self.token.strip()}",
             },
-        }
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-
-        results: list[NormalizedTrackResult] = []
-        async with httpx.AsyncClient(**kwargs) as client:
+            transport=self._transport,
+        ) as client:
             resp = await client.get(
                 f"{self.BASE_URL}/database/search",
                 params={"q": query.strip(), "type": "release", "per_page": min(limit, 8)},
@@ -314,7 +329,11 @@ class DiscogsDiscoveryAdapter(ProviderAdapter):
 
     async def health_check(self) -> dict[str, Any]:
         if not self.is_configured():
-            return {"ok": False, "status": "requires_credentials", "detail": "Configure DISCOGS_TOKEN"}
+            return {
+                "ok": False,
+                "status": "requires_credentials",
+                "detail": "Configure DISCOGS_TOKEN",
+            }
         return {"ok": True, "status": "active", "detail": "Discogs API configurada"}
 
 
@@ -327,10 +346,10 @@ class SpotifyDiscoveryAdapter(ProviderAdapter):
 
     def __init__(
         self,
-        client_id: Optional[str] = None,
-        client_secret: Optional[str] = None,
+        client_id: str | None = None,
+        client_secret: str | None = None,
         timeout: float = 8.0,
-        transport: Optional[httpx.AsyncBaseTransport] = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         cfg = get_settings()
         self.client_id = client_id if client_id is not None else cfg.SPOTIFY_CLIENT_ID
@@ -366,12 +385,8 @@ class SpotifyDiscoveryAdapter(ProviderAdapter):
     ) -> list[NormalizedTrackResult]:
         if not self.is_configured() or not query.strip():
             return []
-        kwargs: dict[str, Any] = {"timeout": self.timeout}
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-
         q_val = f"isrc:{query.strip()}" if search_type == "isrc" else query.strip()
-        async with httpx.AsyncClient(**kwargs) as client:
+        async with build_safe_async_client(timeout=self.timeout, transport=self._transport) as client:
             tok_resp = await client.post(
                 self.TOKEN_URL,
                 data={"grant_type": "client_credentials"},
@@ -425,5 +440,13 @@ class SpotifyDiscoveryAdapter(ProviderAdapter):
 
     async def health_check(self) -> dict[str, Any]:
         if not self.is_configured():
-            return {"ok": False, "status": "requires_credentials", "detail": "Configure SPOTIFY_CLIENT_ID e SPOTIFY_CLIENT_SECRET"}
-        return {"ok": True, "status": "active", "detail": "Credenciais Spotify configuradas (apenas descoberta)"}
+            return {
+                "ok": False,
+                "status": "requires_credentials",
+                "detail": "Configure SPOTIFY_CLIENT_ID e SPOTIFY_CLIENT_SECRET",
+            }
+        return {
+            "ok": True,
+            "status": "active",
+            "detail": "Credenciais Spotify configuradas (apenas descoberta)",
+        }

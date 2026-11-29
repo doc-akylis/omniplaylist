@@ -1,8 +1,10 @@
-from typing import Any, Optional
+from typing import Any
+
 import httpx
 
 from app.config import get_settings
 from app.core.matcher import TrackMatcher
+from app.core.security import build_safe_async_client
 from app.providers.rate_limiter import AsyncRateLimiter
 from app.sources.base import (
     DownloadPermission,
@@ -23,10 +25,10 @@ class FreesoundAdapter(ProviderAdapter):
 
     def __init__(
         self,
-        api_key: Optional[str] = None,
+        api_key: str | None = None,
         timeout: float = 8.0,
-        rate_limiter: Optional[AsyncRateLimiter] = None,
-        transport: Optional[httpx.AsyncBaseTransport] = None,
+        rate_limiter: AsyncRateLimiter | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.api_key = api_key if api_key is not None else get_settings().FREESOUND_API_KEY
         self.timeout = timeout
@@ -51,14 +53,14 @@ class FreesoundAdapter(ProviderAdapter):
             formats=["WAV", "FLAC", "MP3", "OGG"],
             rate_limit_info="60 req/min com FREESOUND_API_KEY gratuita.",
             cost_info="Gratuito (CC0, CC BY, CC BY-NC)",
-            restrictions="Focado em samples/efeitos/gravações CC; download direto de original requer OAuth2 token enquanto preview HQ MP3 usa API Key.",
+            restrictions=(
+                "Focado em samples/efeitos/gravações CC; download direto de original "
+                "requer OAuth2 token enquanto preview HQ MP3 usa API Key."
+            ),
         )
 
     def _build_client(self) -> httpx.AsyncClient:
-        kwargs: dict[str, Any] = {"timeout": self.timeout}
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-        return httpx.AsyncClient(**kwargs)
+        return build_safe_async_client(timeout=self.timeout, transport=self._transport)
 
     async def search_tracks(
         self, query: str, limit: int = 10, search_type: str = "track"
@@ -91,17 +93,27 @@ class FreesoundAdapter(ProviderAdapter):
                 is_lossless = codec in ("wav", "flac", "aiff")
                 lic = str(item.get("license") or "Creative Commons")
 
-                # Without OAuth2 bearer, preview-hq-mp3 is directly fetchable; mark explicitly as preview-hq unless OAuth download endpoint is usable
+                # Without OAuth2 bearer, preview-hq-mp3 is directly fetchable; mark as preview-hq
                 perm = DownloadPermission(
                     status=PermissionStatus.ALLOWED_FREE if hq_preview else PermissionStatus.NOT_DOWNLOADABLE,
                     downloadable=bool(hq_preview),
                     requires_payment=False,
                     license_name=lic,
                     license_url=lic if lic.startswith("http") else None,
-                    reason="Freesound HQ MP3 CC autorizado via token." if hq_preview else "Sem URL de arquivo disponível.",
+                    reason="Freesound HQ MP3 CC autorizado via token."
+                    if hq_preview
+                    else "Sem URL de arquivo disponível.",
                 )
                 fmts = (
-                    [FormatOption(codec="mp3", container="mp3", bitrate_kbps=192, is_lossless=False, download_url=hq_preview)]
+                    [
+                        FormatOption(
+                            codec="mp3",
+                            container="mp3",
+                            bitrate_kbps=192,
+                            is_lossless=False,
+                            download_url=hq_preview,
+                        )
+                    ]
                     if hq_preview
                     else []
                 )
@@ -121,9 +133,12 @@ class FreesoundAdapter(ProviderAdapter):
                         permission=perm,
                         formats=fmts,
                         declared_codec="mp3" if hq_preview else codec,
+                        declared_bitrate_kbps=192 if hq_preview else None,
                         declared_sample_rate_hz=int(item["samplerate"]) if item.get("samplerate") else None,
                         declared_bit_depth=int(item["bitdepth"]) if item.get("bitdepth") else None,
-                        origin_classification="LOSSLESS_SOURCE" if is_lossless else "LOSSY_SOURCE",
+                        origin_classification="LOSSY_SOURCE"
+                        if hq_preview
+                        else ("LOSSLESS_SOURCE" if is_lossless else "LOSSY_SOURCE"),
                         license_info=lic,
                         raw_metadata={"id": fid, "original_type": codec},
                     )
@@ -132,11 +147,22 @@ class FreesoundAdapter(ProviderAdapter):
 
     async def health_check(self) -> dict[str, Any]:
         if not self.is_configured():
-            return {"ok": False, "status": "requires_credentials", "detail": "Configure FREESOUND_API_KEY"}
+            return {
+                "ok": False,
+                "status": "requires_credentials",
+                "detail": "Configure FREESOUND_API_KEY",
+            }
         try:
             async with self._build_client() as client:
-                r = await client.get(f"{self.BASE_URL}/search/text/", params={"query": "piano", "page_size": 1, "token": self.api_key.strip()})
+                r = await client.get(
+                    f"{self.BASE_URL}/search/text/",
+                    params={"query": "piano", "page_size": 1, "token": self.api_key.strip()},
+                )
                 ok = r.status_code == 200
-                return {"ok": ok, "status": "active" if ok else f"http_{r.status_code}", "detail": "Freesound API v2 acessível"}
+                return {
+                    "ok": ok,
+                    "status": "active" if ok else f"http_{r.status_code}",
+                    "detail": "Freesound API v2 acessível",
+                }
         except Exception as e:
             return {"ok": False, "status": "unreachable", "detail": str(e)}

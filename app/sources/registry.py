@@ -1,5 +1,7 @@
-from datetime import datetime, timezone
-from typing import Any, Optional
+import time
+from datetime import UTC, datetime
+from typing import Any
+
 from sqlmodel import Session, select
 
 from app.core.models import MusicProviderConfig
@@ -27,7 +29,7 @@ from app.sources.base import ProviderAdapter
 class MusicSourceRegistry:
     """Central registry of all discovery, preview, authorized download, and commercial delivery adapters."""
 
-    def __init__(self, adapters: Optional[list[ProviderAdapter]] = None):
+    def __init__(self, adapters: list[ProviderAdapter] | None = None):
         self._adapters: dict[str, ProviderAdapter] = {}
         default_list = adapters or self._build_default_adapters()
         for ad in default_list:
@@ -64,16 +66,14 @@ class MusicSourceRegistry:
         for ad in self._build_default_adapters():
             self._adapters[ad.provider_id] = ad
 
-    def get_adapter(self, provider_id: str) -> Optional[ProviderAdapter]:
+    def get_adapter(self, provider_id: str) -> ProviderAdapter | None:
         return self._adapters.get(provider_id)
 
     def all_adapters(self) -> list[ProviderAdapter]:
         return list(self._adapters.values())
 
     def _get_or_create_config(self, session: Session, provider_id: str) -> MusicProviderConfig:
-        cfg = session.exec(
-            select(MusicProviderConfig).where(MusicProviderConfig.provider_id == provider_id)
-        ).first()
+        cfg = session.exec(select(MusicProviderConfig).where(MusicProviderConfig.provider_id == provider_id)).first()
         if cfg:
             return cfg
         cfg = MusicProviderConfig(provider_id=provider_id, enabled=True, priority=100)
@@ -82,7 +82,7 @@ class MusicSourceRegistry:
         session.refresh(cfg)
         return cfg
 
-    def list_providers(self, session: Optional[Session] = None) -> list[dict[str, Any]]:
+    def list_providers(self, session: Session | None = None) -> list[dict[str, Any]]:
         """Return merged capabilities + DB config state without exposing secret values."""
         cfg_map: dict[str, MusicProviderConfig] = {}
         if session is not None:
@@ -108,9 +108,9 @@ class MusicSourceRegistry:
         self,
         session: Session,
         provider_id: str,
-        enabled: Optional[bool] = None,
-        priority: Optional[int] = None,
-    ) -> Optional[MusicProviderConfig]:
+        enabled: bool | None = None,
+        priority: int | None = None,
+    ) -> MusicProviderConfig | None:
         if provider_id not in self._adapters:
             return None
         cfg = self._get_or_create_config(session, provider_id)
@@ -118,7 +118,7 @@ class MusicSourceRegistry:
             cfg.enabled = enabled
         if priority is not None:
             cfg.priority = priority
-        cfg.updated_at = datetime.now(timezone.utc)
+        cfg.updated_at = datetime.now(UTC)
         session.add(cfg)
         session.commit()
         session.refresh(cfg)
@@ -126,8 +126,8 @@ class MusicSourceRegistry:
 
     def get_enabled_adapters(
         self,
-        session: Optional[Session] = None,
-        provider_ids: Optional[list[str]] = None,
+        session: Session | None = None,
+        provider_ids: list[str] | None = None,
     ) -> list[ProviderAdapter]:
         cfg_map: dict[str, MusicProviderConfig] = {}
         if session is not None:
@@ -152,11 +152,14 @@ class MusicSourceRegistry:
         adapter = self._adapters.get(provider_id)
         if not adapter:
             return {"ok": False, "status": "unknown_provider", "detail": "Provedor não registrado"}
+        started = time.perf_counter()
         res = await adapter.health_check()
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
         cfg = self._get_or_create_config(session, provider_id)
         cfg.last_health_status = str(res.get("status", "unknown"))
-        cfg.last_health_check_at = datetime.now(timezone.utc)
-        cfg.updated_at = datetime.now(timezone.utc)
+        cfg.last_health_check_at = datetime.now(UTC)
+        cfg.latency_ms = res.get("latency_ms", latency_ms)
+        cfg.updated_at = datetime.now(UTC)
         session.add(cfg)
         session.commit()
-        return {"provider_id": provider_id, **res}
+        return {"provider_id": provider_id, "latency_ms": cfg.latency_ms, **res}

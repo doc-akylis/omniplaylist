@@ -1,5 +1,6 @@
 from collections import defaultdict
 from typing import Any
+
 from app.core.models import UnifiedTrack
 
 
@@ -85,9 +86,7 @@ class GenreEngine:
             }
         }
         """
-        tree: dict[str, dict[str, Any]] = defaultdict(
-            lambda: {"tracks_count": 0, "subgenres": defaultdict(list)}
-        )
+        tree: dict[str, dict[str, Any]] = defaultdict(lambda: {"tracks_count": 0, "subgenres": defaultdict(list)})
 
         for track in tracks:
             genres = self.classify_track(track)

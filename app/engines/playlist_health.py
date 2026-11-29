@@ -1,12 +1,12 @@
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from pathlib import Path
 import re
-from typing import Any, Optional
-from rapidfuzz import fuzz
-from sqlmodel import Session, select
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
-from app.core.models import Playlist, PlaylistTrackLink, UnifiedTrack
+from sqlmodel import Session
+
+from app.core.models import UnifiedTrack
 from app.engines.deduplicator import Deduplicator
 from app.engines.metadata_engine import MetadataEngine
 
@@ -18,7 +18,8 @@ class HealthIssue:
     track_id: int
     track_title: str
     track_artist: str
-    category: str  # "duplicate", "broken_file", "missing_cover", "missing_album", "live_mixed", "suspicious_duration", "unmatched"
+    # "duplicate", "broken_file", "missing_cover", "missing_album", "live_mixed", "suspicious_duration", "unmatched"
+    category: str
     severity: str  # "warning", "error", "info"
     description: str
     suggested_action: str
@@ -140,7 +141,9 @@ class PlaylistHealthEngine:
                             track_artist=t.artist,
                             category="suspicious_duration",
                             severity="info",
-                            description=f"Duração incomum ({int(dur_sec / 60)} min). Possível set ou gravação contínua.",
+                            description=(
+                                f"Duração incomum ({int(dur_sec / 60)} min). Possível set ou gravação contínua."
+                            ),
                             suggested_action="Verificar se é faixa individual",
                         )
                     )
@@ -215,12 +218,14 @@ class PlaylistHealthEngine:
                     t.cover_url = hd_url
                     session.add(t)
                     fixed_count += 1
-                    self.audit_log.append({
-                        "action": "fix_cover",
-                        "track_id": t.id,
-                        "title": t.title,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                    })
+                    self.audit_log.append(
+                        {
+                            "action": "fix_cover",
+                            "track_id": t.id,
+                            "title": t.title,
+                            "timestamp": datetime.now(UTC).isoformat(),
+                        }
+                    )
         if fixed_count > 0:
             session.commit()
         return fixed_count
@@ -230,12 +235,14 @@ class PlaylistHealthEngine:
         cleared_count = 0
         for t in tracks:
             if t.local_path and not Path(t.local_path).exists():
-                self.audit_log.append({
-                    "action": "clear_broken_path",
-                    "track_id": t.id,
-                    "old_path": t.local_path,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                })
+                self.audit_log.append(
+                    {
+                        "action": "clear_broken_path",
+                        "track_id": t.id,
+                        "old_path": t.local_path,
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
                 t.local_path = None
                 session.add(t)
                 cleared_count += 1

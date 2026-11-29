@@ -1,8 +1,10 @@
-from typing import Any, Optional
+from typing import Any
 from urllib.parse import quote
+
 import httpx
 
 from app.core.matcher import TrackMatcher
+from app.core.security import build_safe_async_client
 from app.providers.rate_limiter import AsyncRateLimiter
 from app.sources.base import (
     DownloadPermission,
@@ -26,8 +28,8 @@ class InternetArchiveAdapter(ProviderAdapter):
     def __init__(
         self,
         timeout: float = 8.0,
-        rate_limiter: Optional[AsyncRateLimiter] = None,
-        transport: Optional[httpx.AsyncBaseTransport] = None,
+        rate_limiter: AsyncRateLimiter | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.timeout = timeout
         self._rate_limiter = rate_limiter or AsyncRateLimiter(min_interval_sec=0.3)
@@ -48,14 +50,13 @@ class InternetArchiveAdapter(ProviderAdapter):
             formats=["FLAC", "WAV", "MP3 (VBR)", "OGG"],
             rate_limit_info="Público sem chave; rate limit suave recomendado (0.3s).",
             cost_info="Gratuito (Acervo público / Creative Commons / Live Music Archive)",
-            restrictions="Respeitar licença individual do item (licenseurl); derivativos MP3 marcados como is_derivative=True.",
+            restrictions=(
+                "Respeitar licença individual do item (licenseurl); derivativos MP3 marcados como is_derivative=True."
+            ),
         )
 
     def _build_client(self) -> httpx.AsyncClient:
-        kwargs: dict[str, Any] = {"timeout": self.timeout}
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-        return httpx.AsyncClient(**kwargs)
+        return build_safe_async_client(timeout=self.timeout, transport=self._transport)
 
     @staticmethod
     def _parse_audio_formats(identifier: str, files: list[dict[str, Any]]) -> list[FormatOption]:
@@ -133,8 +134,8 @@ class InternetArchiveAdapter(ProviderAdapter):
         return results
 
     async def _fetch_item(
-        self, client: httpx.AsyncClient, identifier: str, summary_doc: Optional[dict[str, Any]] = None
-    ) -> Optional[NormalizedTrackResult]:
+        self, client: httpx.AsyncClient, identifier: str, summary_doc: dict[str, Any] | None = None
+    ) -> NormalizedTrackResult | None:
         await self._rate_limiter.acquire()
         resp = await client.get(f"{self.META_URL}/{identifier}")
         if resp.status_code != 200:
@@ -205,7 +206,7 @@ class InternetArchiveAdapter(ProviderAdapter):
             raw_metadata={"identifier": identifier, "file_count": len(formats)},
         )
 
-    async def get_track_details(self, item_id: str) -> Optional[NormalizedTrackResult]:
+    async def get_track_details(self, item_id: str) -> NormalizedTrackResult | None:
         async with self._build_client() as client:
             return await self._fetch_item(client, item_id)
 
@@ -214,6 +215,10 @@ class InternetArchiveAdapter(ProviderAdapter):
             async with self._build_client() as client:
                 r = await client.get(self.SEARCH_URL, params={"q": "mediatype:audio", "rows": 1, "output": "json"})
                 ok = r.status_code == 200
-                return {"ok": ok, "status": "active" if ok else f"http_{r.status_code}", "detail": "Archive.org API acessível"}
+                return {
+                    "ok": ok,
+                    "status": "active" if ok else f"http_{r.status_code}",
+                    "detail": "Archive.org API acessível",
+                }
         except Exception as e:
             return {"ok": False, "status": "unreachable", "detail": str(e)}

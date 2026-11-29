@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
 
 from sqlmodel import Session, select
 
 from app.core.models import AcquisitionRecord, DownloadJob, UnifiedTrack
-from app.engines.download_studio import DownloadStudioEngine
+from app.engines.download_studio import (
+    DownloadStudioEngine,
+    compute_approval_fingerprint,
+    transition_job_state,
+)
 from app.engines.music_search_engine import MusicSearchEngine
 from app.engines.source_quality_comparator import (
     CandidateScoreBreakdown,
@@ -32,9 +37,9 @@ class AcquisitionEngine:
 
     def __init__(
         self,
-        search_engine: Optional[MusicSearchEngine] = None,
-        comparator: Optional[SourceQualityComparator] = None,
-        download_studio: Optional[DownloadStudioEngine] = None,
+        search_engine: MusicSearchEngine | None = None,
+        comparator: SourceQualityComparator | None = None,
+        download_studio: DownloadStudioEngine | None = None,
     ):
         self.search_engine = search_engine or MusicSearchEngine()
         self.comparator = comparator or SourceQualityComparator()
@@ -45,9 +50,9 @@ class AcquisitionEngine:
         group: GroupedRecording,
         comparison: SourceComparisonResult,
         mode: str,
-        preferred_provider_id: Optional[str] = None,
-        preferred_source_item_id: Optional[str] = None,
-    ) -> tuple[Optional[NormalizedTrackResult], Optional[CandidateScoreBreakdown], str]:
+        preferred_provider_id: str | None = None,
+        preferred_source_item_id: str | None = None,
+    ) -> tuple[NormalizedTrackResult | None, CandidateScoreBreakdown | None, str]:
         """Apply policy mode to pick an authorized candidate or explain why none is available."""
         mode_norm = (mode or "ASK_BEFORE_PAID").upper()
 
@@ -63,7 +68,10 @@ class AcquisitionEngine:
                             None,
                             None,
                             c.permission.reason
-                            or f"Fonte '{c.provider_name}' não autoriza download do arquivo completo ({c.permission.status.value}).",
+                            or (
+                                f"Fonte '{c.provider_name}' não autoriza download do arquivo completo "
+                                f"({c.permission.status.value})."
+                            ),
                         )
                     bd = next(
                         (
@@ -81,7 +89,8 @@ class AcquisitionEngine:
                 return (
                     None,
                     None,
-                    "Nenhuma fonte gratuita com download autorizado direto encontrada (apenas prévia, catálogo ou comercial).",
+                    "Nenhuma fonte gratuita com download autorizado direto encontrada "
+                    "(apenas prévia, catálogo ou comercial).",
                 )
             bd = comparison.best_free
             cand = next(
@@ -119,7 +128,8 @@ class AcquisitionEngine:
                 return (
                     cand,
                     bd,
-                    f"Entrega comercial disponível via {bd.provider_name} ({bd.estimated_cost_label or 'paga'}); requer aprovação do usuário.",
+                    f"Entrega comercial disponível via {bd.provider_name} "
+                    f"({bd.estimated_cost_label or 'paga'}); requer aprovação do usuário.",
                 )
             return None, None, comparison.selection_reason
 
@@ -143,7 +153,7 @@ class AcquisitionEngine:
         session: Session,
         group: GroupedRecording,
         cand: NormalizedTrackResult,
-        existing_track_id: Optional[int] = None,
+        existing_track_id: int | None = None,
     ) -> UnifiedTrack:
         """Attach discovery metadata to an existing UnifiedTrack or create a metadata entry cleanly."""
         if existing_track_id:
@@ -187,12 +197,12 @@ class AcquisitionEngine:
         session: Session,
         mode: str = "ASK_BEFORE_PAID",
         profile: str = "ORIGINAL",
-        target_sample_rate_hz: Optional[int] = None,
-        track_id: Optional[int] = None,
-        preferred_provider_id: Optional[str] = None,
-        preferred_source_item_id: Optional[str] = None,
+        target_sample_rate_hz: int | None = None,
+        track_id: int | None = None,
+        preferred_provider_id: str | None = None,
+        preferred_source_item_id: str | None = None,
         allow_downgrade_or_same: bool = False,
-        session_factory: Optional[Callable[[], Session]] = None,
+        session_factory: Callable[[], Session] | None = None,
         execute_now: bool = False,
     ) -> dict[str, Any]:
         """Compare a recording group, select authorized source, gate paid delivery, and enqueue job."""
@@ -233,7 +243,9 @@ class AcquisitionEngine:
                 "comparison": comparison.model_dump(mode="json"),
             }
 
-        is_commercial = cand.permission.status == PermissionStatus.ALLOWED_COMMERCIAL_REQUIRES_APPROVAL or cand.requires_payment
+        is_commercial = (
+            cand.permission.status == PermissionStatus.ALLOWED_COMMERCIAL_REQUIRES_APPROVAL or cand.requires_payment
+        )
         requires_approval = bool(is_commercial)
 
         target_track = self._upsert_metadata_track(
@@ -255,6 +267,10 @@ class AcquisitionEngine:
             is_preview=False,
             source_url=cand.download_url,
             source_label=f"{cand.artist} - {cand.title} ({cand.provider_name})",
+            isrc=cand.isrc or group.isrc,
+            duration_ms=cand.duration_ms,
+            version_type=cand.version_type,
+            suspected_transcode=cand.quality_evidence_type == "SUSPECTED_TRANSCODE",
         )
 
         job = self.download_studio.enqueue_job(
@@ -311,7 +327,7 @@ class AcquisitionEngine:
                 record.status = job.status
                 record.file_sha256 = job.file_sha256
                 record.error_message = job.error_message
-                record.updated_at = datetime.now(timezone.utc)
+                record.updated_at = datetime.now(UTC)
                 session.add(record)
                 session.commit()
                 session.refresh(record)
@@ -331,21 +347,21 @@ class AcquisitionEngine:
         self,
         session: Session,
         query: str = "",
-        artist: Optional[str] = None,
-        title: Optional[str] = None,
-        album: Optional[str] = None,
-        isrc: Optional[str] = None,
+        artist: str | None = None,
+        title: str | None = None,
+        album: str | None = None,
+        isrc: str | None = None,
         search_type: str = "track",
-        provider_ids: Optional[list[str]] = None,
+        provider_ids: list[str] | None = None,
         mode: str = "ASK_BEFORE_PAID",
         profile: str = "ORIGINAL",
-        target_sample_rate_hz: Optional[int] = None,
-        track_id: Optional[int] = None,
-        preferred_provider_id: Optional[str] = None,
-        preferred_source_item_id: Optional[str] = None,
-        group_payload: Optional[dict[str, Any]] = None,
+        target_sample_rate_hz: int | None = None,
+        track_id: int | None = None,
+        preferred_provider_id: str | None = None,
+        preferred_source_item_id: str | None = None,
+        group_payload: dict[str, Any] | None = None,
         allow_downgrade_or_same: bool = False,
-        session_factory: Optional[Callable[[], Session]] = None,
+        session_factory: Callable[[], Session] | None = None,
         execute_now: bool = False,
     ) -> dict[str, Any]:
         """Search multi-source (or reuse supplied grouped recording) and execute acquisition policy."""
@@ -416,20 +432,49 @@ class AcquisitionEngine:
         self,
         job_id: int,
         session: Session,
-        session_factory: Optional[Callable[[], Session]] = None,
+        session_factory: Callable[[], Session] | None = None,
         execute_now: bool = False,
+        expected_fingerprint: str | None = None,
     ) -> dict[str, Any]:
-        """Explicitly approve a commercial AWAITING_APPROVAL job and transition it to QUEUED."""
+        """Explicitly approve a commercial AWAITING_APPROVAL job, verify conditions fingerprint, and queue it."""
         job = session.get(DownloadJob, job_id)
         if not job:
             raise ValueError(f"DownloadJob #{job_id} não encontrado.")
         if job.status != "AWAITING_APPROVAL":
             raise ValueError(f"Job #{job_id} não está aguardando aprovação (status atual: {job.status}).")
 
+        if (
+            expected_fingerprint is not None
+            and job.approval_fingerprint
+            and expected_fingerprint != job.approval_fingerprint
+        ):
+            raise ValueError(
+                f"Fingerprint de aprovação divergente para DownloadJob #{job_id}; condições comerciais alteradas."
+            )
+
+        if job.approval_fingerprint and job.approved_conditions_json:
+            try:
+                conds = json.loads(job.approved_conditions_json)
+            except Exception as exc:
+                raise ValueError(f"Condições comerciais corrompidas no job #{job_id}.") from exc
+            live_fp = compute_approval_fingerprint(
+                provider=job.provider,
+                source_item_id=job.source_item_id,
+                source_url=job.source_url,
+                estimated_cost_label=job.estimated_cost_label,
+                declared_codec=conds.get("declared_codec"),
+                declared_bitrate_kbps=conds.get("declared_bitrate_kbps"),
+                track_id=job.track_id,
+            )
+            if live_fp != job.approval_fingerprint:
+                raise ValueError(
+                    f"Condições comerciais do job #{job_id} foram alteradas após criação; aprovação bloqueada."
+                )
+
+        now = datetime.now(UTC)
         job.approved_by_user = True
-        job.status = "QUEUED"
-        job.current_stage = "QUEUED"
-        job.updated_at = datetime.now(timezone.utc)
+        job.approved_at = now
+        transition_job_state(job, "QUEUED", "QUEUED")
         self.download_studio._append_log(job, "Aquisição comercial aprovada explicitamente pelo usuário.")
         session.add(job)
 
@@ -437,7 +482,7 @@ class AcquisitionEngine:
         if rec:
             rec.approved_by_user = True
             rec.status = "QUEUED"
-            rec.updated_at = datetime.now(timezone.utc)
+            rec.updated_at = now
             session.add(rec)
 
         session.commit()
@@ -454,7 +499,7 @@ class AcquisitionEngine:
                     rec.status = job.status
                     rec.file_sha256 = job.file_sha256
                     rec.error_message = job.error_message
-                    rec.updated_at = datetime.now(timezone.utc)
+                    rec.updated_at = datetime.now(UTC)
                     session.add(rec)
                     session.commit()
                 session.refresh(job)
@@ -470,7 +515,7 @@ class AcquisitionEngine:
         session: Session,
         mode: str = "ASK_BEFORE_PAID",
         profile: str = "ORIGINAL",
-        session_factory: Optional[Callable[[], Session]] = None,
+        session_factory: Callable[[], Session] | None = None,
         execute_now: bool = False,
     ) -> dict[str, Any]:
         """Run discovery & acquisition policy sequentially/cleanly across a list of tracks."""

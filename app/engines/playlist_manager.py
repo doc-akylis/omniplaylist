@@ -1,8 +1,9 @@
-from collections import Counter
-from datetime import datetime, timezone
 import json
+from collections import Counter
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
+
 from sqlmodel import Session, delete, select
 
 from app.core.models import Playlist, PlaylistTrackLink, UnifiedTrack
@@ -40,7 +41,11 @@ class PlaylistManagerEngine:
 
         low_quality = bool(
             (track.car_audio_score is not None and track.car_audio_score < 55.0)
-            or (track.bitrate_kbps is not None and 0 < track.bitrate_kbps < 160 and (track.codec or "").lower() in {"mp3", "aac", "m4a", "ogg"})
+            or (
+                track.bitrate_kbps is not None
+                and 0 < track.bitrate_kbps < 160
+                and (track.codec or "").lower() in {"mp3", "aac", "m4a", "ogg"}
+            )
         )
         if low_quality:
             statuses.append("LOW_QUALITY")
@@ -65,17 +70,17 @@ class PlaylistManagerEngine:
         self,
         session: Session,
         name: str,
-        description: Optional[str] = None,
-        cover_url: Optional[str] = None,
-        track_ids: Optional[list[int]] = None,
+        description: str | None = None,
+        cover_url: str | None = None,
+        track_ids: list[int] | None = None,
     ) -> Playlist:
         pl = Playlist(
             name=name.strip(),
             description=description,
             cover_url=cover_url,
             source_provider="local",
-            created_at=datetime.now(timezone.utc),
-            updated_at=datetime.now(timezone.utc),
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
         )
         session.add(pl)
         session.commit()
@@ -90,10 +95,10 @@ class PlaylistManagerEngine:
         self,
         session: Session,
         playlist_id: int,
-        name: Optional[str] = None,
-        description: Optional[str] = None,
-        cover_url: Optional[str] = None,
-    ) -> Optional[Playlist]:
+        name: str | None = None,
+        description: str | None = None,
+        cover_url: str | None = None,
+    ) -> Playlist | None:
         pl = session.get(Playlist, playlist_id)
         if not pl:
             return None
@@ -103,7 +108,7 @@ class PlaylistManagerEngine:
             pl.description = description
         if cover_url is not None:
             pl.cover_url = cover_url
-        pl.updated_at = datetime.now(timezone.utc)
+        pl.updated_at = datetime.now(UTC)
         session.add(pl)
         session.commit()
         session.refresh(pl)
@@ -119,9 +124,7 @@ class PlaylistManagerEngine:
         session.commit()
         return True
 
-    def duplicate_playlist(
-        self, session: Session, playlist_id: int, new_name: Optional[str] = None
-    ) -> Optional[Playlist]:
+    def duplicate_playlist(self, session: Session, playlist_id: int, new_name: str | None = None) -> Playlist | None:
         src = session.get(Playlist, playlist_id)
         if not src:
             return None
@@ -156,7 +159,7 @@ class PlaylistManagerEngine:
                     playlist_id=playlist_id,
                     track_id=tid,
                     position=next_pos,
-                    added_at=datetime.now(timezone.utc),
+                    added_at=datetime.now(UTC),
                 )
             )
             existing_ids.add(tid)
@@ -164,7 +167,7 @@ class PlaylistManagerEngine:
             added += 1
 
         if added:
-            pl.updated_at = datetime.now(timezone.utc)
+            pl.updated_at = datetime.now(UTC)
             session.add(pl)
             session.commit()
         return added
@@ -192,7 +195,7 @@ class PlaylistManagerEngine:
             lnk.position = idx
             session.add(lnk)
 
-        pl.updated_at = datetime.now(timezone.utc)
+        pl.updated_at = datetime.now(UTC)
         session.add(pl)
         session.commit()
         return removed
@@ -231,7 +234,7 @@ class PlaylistManagerEngine:
                 session.add(lnk)
                 pos += 1
 
-        pl.updated_at = datetime.now(timezone.utc)
+        pl.updated_at = datetime.now(UTC)
         session.add(pl)
         session.commit()
         return self.get_ordered_tracks(session, playlist_id)

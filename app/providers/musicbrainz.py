@@ -1,7 +1,9 @@
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
+
 import httpx
 
+from app.core.security import build_safe_async_client
 from app.providers.rate_limiter import AsyncRateLimiter
 
 
@@ -9,14 +11,14 @@ from app.providers.rate_limiter import AsyncRateLimiter
 class MusicBrainzMatch:
     """Structured metadata returned by MusicBrainz + Cover Art Archive."""
 
-    recording_id: Optional[str] = None
-    isrc: Optional[str] = None
-    title: Optional[str] = None
-    artist: Optional[str] = None
-    album: Optional[str] = None
-    release_id: Optional[str] = None
-    release_year: Optional[int] = None
-    hd_cover_url: Optional[str] = None
+    recording_id: str | None = None
+    isrc: str | None = None
+    title: str | None = None
+    artist: str | None = None
+    album: str | None = None
+    release_id: str | None = None
+    release_year: int | None = None
+    hd_cover_url: str | None = None
 
 
 class MusicBrainzProvider:
@@ -34,27 +36,25 @@ class MusicBrainzProvider:
     def __init__(
         self,
         timeout: float = 10.0,
-        rate_limiter: Optional[AsyncRateLimiter] = None,
-        transport: Optional[httpx.AsyncBaseTransport] = None,
+        rate_limiter: AsyncRateLimiter | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.timeout = timeout
         self._rate_limiter = rate_limiter or AsyncRateLimiter(min_interval_sec=1.0)
         self._transport = transport
 
     def _build_client(self) -> httpx.AsyncClient:
-        kwargs: dict[str, Any] = {
-            "timeout": self.timeout,
-            "headers": {
+        return build_safe_async_client(
+            timeout=self.timeout,
+            headers={
                 "User-Agent": self.USER_AGENT,
                 "Accept": "application/json",
             },
-        }
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-        return httpx.AsyncClient(**kwargs)
+            transport=self._transport,
+        )
 
     @staticmethod
-    def _parse_year(date_str: Optional[str]) -> Optional[int]:
+    def _parse_year(date_str: str | None) -> int | None:
         if date_str and len(date_str) >= 4:
             try:
                 return int(date_str[:4])
@@ -92,14 +92,14 @@ class MusicBrainzProvider:
             release_year=release_year,
         )
 
-    async def lookup_by_isrc(self, isrc: str) -> Optional[MusicBrainzMatch]:
+    async def lookup_by_isrc(self, isrc: str) -> MusicBrainzMatch | None:
         """Lookup a recording by ISRC via MusicBrainz WS2."""
         if not isrc or not isrc.strip():
             return None
 
         clean_isrc = isrc.strip().upper()
-        await self._rate_limiter.acquire()
         async with self._build_client() as client:
+            await self._rate_limiter.acquire()
             try:
                 resp = await client.get(
                     f"{self.BASE_URL}/recording",
@@ -119,7 +119,7 @@ class MusicBrainzProvider:
                 print(f"[MusicBrainzProvider] ISRC lookup error ({clean_isrc}): {e}")
         return None
 
-    async def search_recording(self, artist: str, title: str) -> Optional[MusicBrainzMatch]:
+    async def search_recording(self, artist: str, title: str) -> MusicBrainzMatch | None:
         """Search recording by artist and title via MusicBrainz WS2."""
         if not artist and not title:
             return None
@@ -131,8 +131,8 @@ class MusicBrainzProvider:
             parts.append(f'recording:"{title.strip()}"')
         query = " AND ".join(parts)
 
-        await self._rate_limiter.acquire()
         async with self._build_client() as client:
+            await self._rate_limiter.acquire()
             try:
                 resp = await client.get(
                     f"{self.BASE_URL}/recording",
@@ -156,8 +156,8 @@ class MusicBrainzProvider:
         if not clean:
             return []
 
-        await self._rate_limiter.acquire()
         async with self._build_client() as client:
+            await self._rate_limiter.acquire()
             try:
                 resp = await client.get(
                     f"{self.BASE_URL}/recording",
@@ -178,7 +178,7 @@ class MusicBrainzProvider:
                 print(f"[MusicBrainzProvider] Free-text search error ({clean}): {e}")
         return []
 
-    async def fetch_cover_art(self, release_id: str) -> Optional[str]:
+    async def fetch_cover_art(self, release_id: str) -> str | None:
         """Fetch HD cover art URL from Cover Art Archive for a MusicBrainz release ID."""
         if not release_id:
             return None

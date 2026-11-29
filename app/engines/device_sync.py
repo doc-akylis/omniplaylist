@@ -1,11 +1,8 @@
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from pathlib import Path
-import re
 import shutil
-from typing import Any, Optional
+from dataclasses import dataclass, field
+from pathlib import Path
 
-from app.core.models import DeviceSyncProfile, Playlist, UnifiedTrack
+from app.core.models import DeviceSyncProfile, UnifiedTrack
 from app.engines.usb_exporter import UsbCarExporter
 
 
@@ -17,7 +14,7 @@ class SyncItemPreview:
     title: str
     artist: str
     action: str  # "copy_new", "already_synced", "update_modified", "orphan_on_device"
-    source_path: Optional[str]
+    source_path: str | None
     target_rel_path: str
     file_size_bytes: int
 
@@ -47,7 +44,7 @@ class DeviceSyncEngine:
         self,
         tracks: list[UnifiedTrack],
         target_dir: Path,
-        profile: Optional[DeviceSyncProfile] = None,
+        profile: DeviceSyncProfile | None = None,
     ) -> SyncPlanPreview:
         """Analyze differences between playlist tracks and target drive/folder."""
         items: list[SyncItemPreview] = []
@@ -109,7 +106,7 @@ class DeviceSyncEngine:
 
         # 3. Identify orphan files remaining on target
         orphan_count = len(existing_target_files)
-        for rel_low, f_path in existing_target_files.items():
+        for _rel_low, f_path in existing_target_files.items():
             items.append(
                 SyncItemPreview(
                     track_id=0,

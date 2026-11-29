@@ -42,10 +42,7 @@ class SchedulerEngine:
         while not self._stop_event.is_set():
             now = datetime.utcnow()
             for job in self.jobs:
-                if (
-                    not job.last_run
-                    or (now - job.last_run).total_seconds() >= job.interval_seconds
-                ):
+                if not job.last_run or (now - job.last_run).total_seconds() >= job.interval_seconds:
                     job.last_run = now
                     try:
                         await job.task_func()
@@ -55,7 +52,7 @@ class SchedulerEngine:
             # Sleep short interval before next evaluation tick
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=1.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
 
     def start(self) -> None:

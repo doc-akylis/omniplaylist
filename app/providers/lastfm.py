@@ -1,7 +1,9 @@
-from typing import Any, Optional
+from typing import Any
+
 import httpx
 
 from app.config import get_settings
+from app.core.security import build_safe_async_client
 
 
 class LastFMProvider:
@@ -14,9 +16,9 @@ class LastFMProvider:
 
     def __init__(
         self,
-        api_key: Optional[str] = None,
+        api_key: str | None = None,
         timeout: float = 8.0,
-        transport: Optional[httpx.AsyncBaseTransport] = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.api_key = api_key if api_key is not None else get_settings().LASTFM_API_KEY
         self.timeout = timeout
@@ -27,10 +29,7 @@ class LastFMProvider:
         return bool(self.api_key and self.api_key.strip())
 
     def _build_client(self) -> httpx.AsyncClient:
-        kwargs: dict[str, Any] = {"timeout": self.timeout}
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-        return httpx.AsyncClient(**kwargs)
+        return build_safe_async_client(timeout=self.timeout, transport=self._transport)
 
     async def get_track_tags(self, artist: str, title: str, limit: int = 8) -> list[str]:
         """Fetch top community genre/mood tags for a track from Last.fm."""
@@ -59,9 +58,7 @@ class LastFMProvider:
                 print(f"[LastFMProvider] Top tags error ({artist} - {title}): {e}")
         return []
 
-    async def get_similar_tracks(
-        self, artist: str, title: str, limit: int = 10
-    ) -> list[dict[str, Any]]:
+    async def get_similar_tracks(self, artist: str, title: str, limit: int = 10) -> list[dict[str, Any]]:
         """Fetch similar tracks from Last.fm."""
         if not self.is_configured() or not artist or not title:
             return []

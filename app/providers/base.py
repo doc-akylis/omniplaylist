@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Optional
+
 from app.core.models import UnifiedTrack
 
 
@@ -24,13 +24,11 @@ class BaseMusicProvider(ABC):
         pass
 
     @abstractmethod
-    async def create_playlist(
-        self, name: str, tracks: list[UnifiedTrack], description: str = ""
-    ) -> str:
+    async def create_playlist(self, name: str, tracks: list[UnifiedTrack], description: str = "") -> str:
         """Create a new playlist and insert tracks. Return new playlist ID."""
         pass
 
     @abstractmethod
-    async def get_track(self, track_id: str) -> Optional[UnifiedTrack]:
+    async def get_track(self, track_id: str) -> UnifiedTrack | None:
         """Retrieve detailed metadata for a single track by provider ID."""
         pass

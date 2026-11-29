@@ -1,6 +1,8 @@
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
+
 from ytmusicapi import YTMusic
+
 from app.config import get_settings
 from app.core.models import UnifiedTrack
 from app.providers.base import BaseMusicProvider
@@ -13,7 +15,7 @@ class YTMusicProvider(BaseMusicProvider):
 
     def __init__(self):
         self.settings = get_settings()
-        self.client: Optional[YTMusic] = None
+        self.client: YTMusic | None = None
 
     async def authenticate(self) -> bool:
         """Initialize YTMusic client using OAuth file if present, else anonymous."""
@@ -74,9 +76,7 @@ class YTMusicProvider(BaseMusicProvider):
         tracks_data = playlist_data.get("tracks", [])
         return [self._to_unified_track(t) for t in tracks_data if t.get("videoId")]
 
-    async def create_playlist(
-        self, name: str, tracks: list[UnifiedTrack], description: str = ""
-    ) -> str:
+    async def create_playlist(self, name: str, tracks: list[UnifiedTrack], description: str = "") -> str:
         """Create a new playlist in YouTube Music."""
         if not self.client:
             await self.authenticate()
@@ -91,7 +91,7 @@ class YTMusicProvider(BaseMusicProvider):
         )
         return str(playlist_id)
 
-    async def get_track(self, track_id: str) -> Optional[UnifiedTrack]:
+    async def get_track(self, track_id: str) -> UnifiedTrack | None:
         """Get song details from YouTube Music."""
         if not self.client:
             await self.authenticate()

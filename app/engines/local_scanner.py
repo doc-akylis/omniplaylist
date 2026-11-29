@@ -1,11 +1,11 @@
 import asyncio
+import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import re
-from typing import Any, Optional
+from typing import Any
+
 import mutagen
-from mutagen.easyid3 import EasyID3
 from sqlmodel import Session, select
 
 from app.core.models import UnifiedTrack
@@ -23,7 +23,7 @@ class LocalScanner:
     def scan_directory(
         self,
         folder_path: Path,
-        progress_callback: Optional[Callable[[int, int, str], Any]] = None,
+        progress_callback: Callable[[int, int, str], Any] | None = None,
         analyze_technical: bool = False,
     ) -> dict[str, int]:
         """Scan a folder recursively and index audio files into SQLite (synchronous wrapper).
@@ -41,9 +41,7 @@ class LocalScanner:
             try:
                 asyncio.get_running_loop()
             except RuntimeError:
-                analysis_stats = asyncio.run(
-                    self._analyze_new_tracks(new_track_ids, progress_callback)
-                )
+                analysis_stats = asyncio.run(self._analyze_new_tracks(new_track_ids, progress_callback))
             else:
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     analysis_stats = pool.submit(
@@ -57,7 +55,7 @@ class LocalScanner:
     async def scan_directory_async(
         self,
         folder_path: Path,
-        progress_callback: Optional[Callable[[int, int, str], Any]] = None,
+        progress_callback: Callable[[int, int, str], Any] | None = None,
         analyze_technical: bool = False,
     ) -> dict[str, int]:
         """Scan a folder recursively and index audio files into SQLite asynchronously."""
@@ -72,16 +70,14 @@ class LocalScanner:
     def _scan_and_index(
         self,
         folder_path: Path,
-        progress_callback: Optional[Callable[[int, int, str], Any]] = None,
+        progress_callback: Callable[[int, int, str], Any] | None = None,
     ) -> tuple[dict[str, int], list[int]]:
         """Walk folder_path, extract tags and persist new tracks, returning stats and new IDs."""
         stats = {"scanned": 0, "added": 0, "skipped": 0}
         if not folder_path.exists() or not folder_path.is_dir():
             return stats, []
 
-        audio_files = [
-            f for f in folder_path.rglob("*") if f.suffix.lower() in self.SUPPORTED_EXTENSIONS
-        ]
+        audio_files = [f for f in folder_path.rglob("*") if f.suffix.lower() in self.SUPPORTED_EXTENSIONS]
         total = len(audio_files)
         new_track_ids: list[int] = []
 
@@ -92,9 +88,7 @@ class LocalScanner:
                     progress_callback(idx, total, file_path.name)
 
                 # Check if already indexed by local_path
-                existing = session.exec(
-                    select(UnifiedTrack).where(UnifiedTrack.local_path == str(file_path))
-                ).first()
+                existing = session.exec(select(UnifiedTrack).where(UnifiedTrack.local_path == str(file_path))).first()
                 if existing:
                     stats["skipped"] += 1
                     continue
@@ -109,9 +103,7 @@ class LocalScanner:
             # Collect IDs of newly added tracks for technical analysis
             if stats["added"] > 0:
                 new_tracks = session.exec(
-                    select(UnifiedTrack.id).where(UnifiedTrack.local_path.in_(
-                        [str(f) for f in audio_files]
-                    ))
+                    select(UnifiedTrack.id).where(UnifiedTrack.local_path.in_([str(f) for f in audio_files]))
                 ).all()
                 new_track_ids = [tid for tid in new_tracks if tid is not None]
 
@@ -120,7 +112,7 @@ class LocalScanner:
     async def _analyze_new_tracks(
         self,
         track_ids: list[int],
-        progress_callback: Optional[Callable[[int, int, str], Any]] = None,
+        progress_callback: Callable[[int, int, str], Any] | None = None,
     ) -> dict[str, int]:
         """Run technical analysis on specific track IDs."""
         engine = TechnicalAnalysisEngine()
@@ -146,7 +138,7 @@ class LocalScanner:
 
         return stats
 
-    def _extract_metadata(self, file_path: Path) -> Optional[UnifiedTrack]:
+    def _extract_metadata(self, file_path: Path) -> UnifiedTrack | None:
         """Extract metadata using Mutagen with filename fallback."""
         title = None
         artist = None

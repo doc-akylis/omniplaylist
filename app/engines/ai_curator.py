@@ -1,7 +1,6 @@
-from dataclasses import dataclass, field
 import re
-from typing import Any, Optional
-from rapidfuzz import fuzz
+from dataclasses import dataclass, field
+from typing import Any
 
 from app.core.models import UnifiedTrack
 from app.engines.audio_analyzer import AudioAnalyzer
@@ -13,12 +12,12 @@ class SmartDJFilter:
     """Structured musical curation criteria extracted from natural language or custom filters."""
 
     target_genres: list[str] = field(default_factory=list)
-    year_range: Optional[tuple[int, int]] = None
-    bpm_range: Optional[tuple[float, float]] = None
-    energy_level: Optional[str] = None  # "low", "medium", "high", "progressive"
-    mood: Optional[str] = None  # "festa", "relax", "treino", "romantico", "foco", "melancolico"
-    language: Optional[str] = None  # "nacional", "internacional"
-    target_duration_ms: Optional[int] = None
+    year_range: tuple[int, int] | None = None
+    bpm_range: tuple[float, float] | None = None
+    energy_level: str | None = None  # "low", "medium", "high", "progressive"
+    mood: str | None = None  # "festa", "relax", "treino", "romantico", "foco", "melancolico"
+    language: str | None = None  # "nacional", "internacional"
+    target_duration_ms: int | None = None
     track_count: int = 20
     required_artists: list[str] = field(default_factory=list)
     excluded_artists: list[str] = field(default_factory=list)
@@ -48,7 +47,7 @@ class SmartDJResult:
     tracks: list[UnifiedTrack]
     justifications: dict[int, str]
     total_duration_ms: int
-    average_bpm: Optional[float]
+    average_bpm: float | None
     transition_summary: str
 
 
@@ -184,12 +183,27 @@ class AICurator:
         sem_matches = re.findall(r"sem\s+([a-zA-Z0-9\s]+?)(?:,|\.|$|e\s|com\s)", p_lower)
         for neg in sem_matches:
             cleaned_neg = neg.strip()
-            if len(cleaned_neg) >= 3 and cleaned_neg not in ["músicas lentas", "musicas lentas", "repetir"]:
+            if len(cleaned_neg) >= 3 and cleaned_neg not in [
+                "músicas lentas",
+                "musicas lentas",
+                "repetir",
+            ]:
                 filt.excluded_artists.append(cleaned_neg)
 
         # Tokenize remaining words as keywords
         words = re.findall(r"\w+", p_lower)
-        stopwords = {"para", "com", "uma", "playlist", "musicas", "músicas", "faixas", "anos", "pelo", "pela"}
+        stopwords = {
+            "para",
+            "com",
+            "uma",
+            "playlist",
+            "musicas",
+            "músicas",
+            "faixas",
+            "anos",
+            "pelo",
+            "pela",
+        }
         filt.keywords = [w for w in words if len(w) > 3 and w not in stopwords]
 
         return filt
@@ -199,7 +213,7 @@ class AICurator:
         self,
         track: UnifiedTrack,
         criteria: SmartDJFilter,
-        weights: Optional[dict[str, float]] = None,
+        weights: dict[str, float] | None = None,
     ) -> ScoredTrack:
         """Stage 5: Multi-parameter scoring with justification builder."""
         w = {
@@ -271,9 +285,7 @@ class AICurator:
         return ScoredTrack(track=track, score=round(score, 2), reasons=reasons)
 
     # 4. Sequence Organizer
-    def organize_sequence(
-        self, criteria: SmartDJFilter, scored_tracks: list[ScoredTrack]
-    ) -> list[ScoredTrack]:
+    def organize_sequence(self, criteria: SmartDJFilter, scored_tracks: list[ScoredTrack]) -> list[ScoredTrack]:
         """Stage 6: Intelligent ordering respecting DJ Camelot, BPM curve or Energy."""
         if len(scored_tracks) <= 1:
             return scored_tracks
@@ -291,27 +303,24 @@ class AICurator:
 
         elif mode == "energy_curve":
             # Sort with lowest energy/BPM at start and highest at peak
-            return sorted(scored_tracks, key=lambda s: (s.track.bpm or 100))
+            return sorted(scored_tracks, key=lambda s: s.track.bpm or 100)
 
         elif mode in ("harmonic", "combined"):
-            # Use Camelot sorting logic
+            # Use Camelot sorting logic keyed by object identity so unsaved tracks (id=None) never collapse
             tracks_only = [s.track for s in scored_tracks]
             sorted_tracks = self.audio_analyzer.sort_playlist_for_dj(tracks_only)
 
-            # Map back to ScoredTrack order
-            track_map = {s.track.id: s for s in scored_tracks}
+            track_map = {id(s.track): s for s in scored_tracks}
             result = []
             for t in sorted_tracks:
-                if t.id in track_map:
-                    result.append(track_map[t.id])
+                if id(t) in track_map:
+                    result.append(track_map[id(t)])
             return result
 
         return scored_tracks
 
     # 5. Validator and Deduplicator
-    def validate_playlist(
-        self, criteria: SmartDJFilter, candidates: list[ScoredTrack]
-    ) -> list[ScoredTrack]:
+    def validate_playlist(self, criteria: SmartDJFilter, candidates: list[ScoredTrack]) -> list[ScoredTrack]:
         """Stage 7: Enforce unique artist restriction, max count and total duration constraints."""
         validated: list[ScoredTrack] = []
         seen_artists: set[str] = set()
@@ -341,7 +350,7 @@ class AICurator:
 
     # 6. Full Pipeline Entrypoint
     def generate_smart_dj_set(
-        self, prompt: str, catalog: list[UnifiedTrack], custom_filter: Optional[SmartDJFilter] = None
+        self, prompt: str, catalog: list[UnifiedTrack], custom_filter: SmartDJFilter | None = None
     ) -> SmartDJResult:
         """Stage 8: End-to-end execution returning the complete SmartDJResult."""
         criteria = custom_filter or self.parse_prompt_to_filter(prompt)
@@ -356,12 +365,16 @@ class AICurator:
         # If empty, fallback to catalog slice with default score (strictly respecting exclusions)
         if not eligible and catalog:
             non_excluded = [
-                t for t in catalog
-                if not any(exc.lower() in t.artist.lower() or exc.lower() in t.title.lower() for exc in criteria.excluded_artists)
+                t
+                for t in catalog
+                if not any(
+                    exc.lower() in t.artist.lower() or exc.lower() in t.title.lower()
+                    for exc in criteria.excluded_artists
+                )
             ]
             eligible = [
                 ScoredTrack(track=t, score=10.0, reasons=["Seleção inicial do acervo"])
-                for t in non_excluded[:criteria.track_count]
+                for t in non_excluded[: criteria.track_count]
             ]
 
         # Validate restrictions (unique artists, exclusions, duration)
@@ -389,9 +402,7 @@ class AICurator:
         )
 
     # Backward compatibility method
-    def build_playlist(
-        self, prompt: str, catalog: list[UnifiedTrack], limit: int = 25
-    ) -> list[UnifiedTrack]:
+    def build_playlist(self, prompt: str, catalog: list[UnifiedTrack], limit: int = 25) -> list[UnifiedTrack]:
         """Backward-compatible helper returning list of UnifiedTracks."""
         filt = self.parse_prompt_to_filter(prompt)
         filt.track_count = limit

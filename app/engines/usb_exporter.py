@@ -1,7 +1,7 @@
-from pathlib import Path
 import re
 import shutil
-from typing import Optional
+from pathlib import Path
+
 from app.core.models import Playlist, UnifiedTrack
 
 

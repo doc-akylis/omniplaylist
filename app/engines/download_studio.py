@@ -1,22 +1,26 @@
-from abc import ABC, abstractmethod
 import asyncio
-from datetime import datetime, timezone
+import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import time
-from typing import Any, Callable, Optional
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 from urllib.parse import urljoin
+
 import httpx
 from sqlmodel import Session, select
 
 from app.config import get_settings
-from app.core.models import AudioProvenance, DownloadJob, UnifiedTrack
+from app.core.models import AcquisitionRecord, AudioProvenance, DownloadJob, UnifiedTrack
 from app.core.security import (
     MAX_DOWNLOAD_BYTES,
     SecurityValidationError,
+    build_safe_async_client,
     compute_sha256,
     safe_join_path,
     validate_audio_magic_bytes,
@@ -27,6 +31,60 @@ from app.engines.conversion_engine import ConversionEngine
 from app.engines.tagging_engine import TaggingEngine
 from app.engines.technical_analysis import TechnicalAnalysisEngine
 from app.engines.upgrade_engine import CandidateSource, UpgradeEngine
+
+VALID_JOB_TRANSITIONS: dict[str, set[str]] = {
+    "AWAITING_APPROVAL": {"QUEUED", "CANCELLED", "FAILED"},
+    "QUEUED": {"DOWNLOADING", "VALIDATING", "PAUSED", "CANCELLED", "FAILED"},
+    "DOWNLOADING": {"VALIDATING", "CONVERTING", "PAUSED", "QUEUED", "CANCELLED", "FAILED"},
+    "PAUSED": {"DOWNLOADING", "QUEUED", "CANCELLED", "FAILED"},
+    "VALIDATING": {"CONVERTING", "TAGGING", "ANALYZING", "QUEUED", "CANCELLED", "FAILED"},
+    "CONVERTING": {"TAGGING", "ANALYZING", "QUEUED", "CANCELLED", "FAILED"},
+    "TAGGING": {"ANALYZING", "QUEUED", "CANCELLED", "FAILED"},
+    "ANALYZING": {"COMPLETED", "QUEUED", "CANCELLED", "FAILED"},
+    "FAILED": {"QUEUED", "CANCELLED"},
+    "CANCELLED": {"QUEUED"},
+    "COMPLETED": set(),
+}
+
+
+class InvalidStateTransitionError(ValueError):
+    """Raised when a DownloadJob state transition violates the formal state machine."""
+
+
+def transition_job_state(job: DownloadJob, target_status: str, stage: str | None = None) -> None:
+    """Validate and apply a formal DownloadJob state machine transition."""
+    current = (job.status or "QUEUED").upper()
+    target = target_status.upper()
+    if current != target:
+        allowed = VALID_JOB_TRANSITIONS.get(current, set())
+        if target not in allowed:
+            raise InvalidStateTransitionError(f"Transição inválida de DownloadJob #{job.id}: {current} -> {target}")
+    job.status = target
+    job.current_stage = stage or target
+    job.updated_at = datetime.now(UTC)
+
+
+def compute_approval_fingerprint(
+    provider: str,
+    source_item_id: str | None,
+    source_url: str | None,
+    estimated_cost_label: str | None,
+    declared_codec: str | None,
+    declared_bitrate_kbps: int | None,
+    track_id: int | None,
+) -> str:
+    """Compute a stable SHA-256 fingerprint binding commercial approval to exact terms."""
+    payload = {
+        "provider": (provider or "").strip().lower(),
+        "source_item_id": source_item_id or "",
+        "source_url": source_url or "",
+        "estimated_cost_label": estimated_cost_label or "",
+        "declared_codec": (declared_codec or "").strip().lower(),
+        "declared_bitrate_kbps": declared_bitrate_kbps,
+        "track_id": track_id,
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 class BaseAcquisitionProvider(ABC):
@@ -39,10 +97,10 @@ class BaseAcquisitionProvider(ABC):
         self,
         job: DownloadJob,
         temp_dir: Path,
-        progress_cb: Callable[[float, Optional[float], Optional[float], Optional[int]], None],
+        progress_cb: Callable[[float, float | None, float | None, int | None], None],
         cancel_event: asyncio.Event,
         pause_event: asyncio.Event,
-    ) -> tuple[Optional[Path], Optional[str]]:
+    ) -> tuple[Path | None, str | None]:
         """Download or stage source audio into temp_dir. Returns (staged_path, error_message)."""
         pass
 
@@ -52,7 +110,7 @@ class AuthorizedSourceProvider(BaseAcquisitionProvider):
 
     provider_name: str = "authorized_url"
 
-    def __init__(self, transport: Optional[httpx.AsyncBaseTransport] = None, timeout: float = 60.0):
+    def __init__(self, transport: httpx.AsyncBaseTransport | None = None, timeout: float = 60.0):
         self._transport = transport
         self.timeout = timeout
 
@@ -60,10 +118,10 @@ class AuthorizedSourceProvider(BaseAcquisitionProvider):
         self,
         job: DownloadJob,
         temp_dir: Path,
-        progress_cb: Callable[[float, Optional[float], Optional[float], Optional[int]], None],
+        progress_cb: Callable[[float, float | None, float | None, int | None], None],
         cancel_event: asyncio.Event,
         pause_event: asyncio.Event,
-    ) -> tuple[Optional[Path], Optional[str]]:
+    ) -> tuple[Path | None, str | None]:
         temp_dir.mkdir(parents=True, exist_ok=True)
 
         # 1. Local file source staging (for profile conversions or verified local upgrades)
@@ -79,11 +137,18 @@ class AuthorizedSourceProvider(BaseAcquisitionProvider):
 
         # 2. Authorized HTTP/HTTPS source URL
         if job.requires_approval and not job.approved_by_user:
-            return None, "Aquisição comercial bloqueada: aprovação explícita do usuário obrigatória antes do download."
+            return (
+                None,
+                "Aquisição comercial bloqueada: aprovação explícita do usuário obrigatória antes do download.",
+            )
 
         url = (job.source_url or "").strip()
         if not url:
-            return None, "Nenhuma URL autorizada ou arquivo local fornecido; APIs de catálogo sem áudio completo não podem ser baixadas."
+            return (
+                None,
+                "Nenhuma URL autorizada ou arquivo local fornecido; "
+                "APIs de catálogo sem áudio completo não podem ser baixadas.",
+            )
 
         try:
             current_url = validate_external_url(url)
@@ -98,12 +163,11 @@ class AuthorizedSourceProvider(BaseAcquisitionProvider):
         except SecurityValidationError as sec_err:
             return None, f"Caminho de destino inseguro: {sec_err}"
 
-        client_kwargs: dict[str, Any] = {"timeout": self.timeout, "follow_redirects": False}
-        if self._transport is not None:
-            client_kwargs["transport"] = self._transport
-
         try:
-            async with httpx.AsyncClient(**client_kwargs) as client:
+            async with build_safe_async_client(
+                timeout=self.timeout,
+                transport=self._transport,
+            ) as client:
                 max_hops = 5
                 hops = 0
                 while True:
@@ -118,7 +182,10 @@ class AuthorizedSourceProvider(BaseAcquisitionProvider):
                             try:
                                 current_url = validate_external_url(next_url)
                             except SecurityValidationError as sec_err:
-                                return None, f"Redirecionamento bloqueado pela política anti-SSRF: {sec_err}"
+                                return (
+                                    None,
+                                    f"Redirecionamento bloqueado pela política anti-SSRF: {sec_err}",
+                                )
                             hops += 1
                             continue
 
@@ -128,7 +195,10 @@ class AuthorizedSourceProvider(BaseAcquisitionProvider):
                         content_type = resp.headers.get("Content-Type")
                         total_bytes = int(resp.headers.get("Content-Length") or 0) or None
                         if total_bytes and total_bytes > MAX_DOWNLOAD_BYTES:
-                            return None, f"Arquivo excede o limite de segurança ({MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB)."
+                            return (
+                                None,
+                                f"Arquivo excede o limite de segurança ({MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB).",
+                            )
 
                         downloaded = 0
                         started = time.monotonic()
@@ -145,7 +215,11 @@ class AuthorizedSourceProvider(BaseAcquisitionProvider):
                                     continue
                                 downloaded += len(chunk)
                                 if downloaded > MAX_DOWNLOAD_BYTES:
-                                    return None, f"Download abortado: excedeu limite máximo de {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB."
+                                    max_mb = MAX_DOWNLOAD_BYTES // (1024 * 1024)
+                                    return (
+                                        None,
+                                        f"Download abortado: excedeu limite máximo de {max_mb} MB.",
+                                    )
                                 f.write(chunk)
                                 elapsed = max(0.001, time.monotonic() - started)
                                 speed = downloaded / elapsed
@@ -176,17 +250,17 @@ class DownloadStudioEngine:
 
     def __init__(
         self,
-        output_dir: Optional[Path] = None,
-        backup_dir: Optional[Path] = None,
-        temp_dir: Optional[Path] = None,
+        output_dir: Path | None = None,
+        backup_dir: Path | None = None,
+        temp_dir: Path | None = None,
         max_concurrent: int = 2,
-        provider: Optional[BaseAcquisitionProvider] = None,
-        conversion_engine: Optional[ConversionEngine] = None,
-        tagging_engine: Optional[TaggingEngine] = None,
-        tech_engine: Optional[TechnicalAnalysisEngine] = None,
-        quality_engine: Optional[AudioQualityIntelligenceEngine] = None,
-        upgrade_engine: Optional[UpgradeEngine] = None,
-        ws_broadcast: Optional[Callable[[dict[str, Any]], Any]] = None,
+        provider: BaseAcquisitionProvider | None = None,
+        conversion_engine: ConversionEngine | None = None,
+        tagging_engine: TaggingEngine | None = None,
+        tech_engine: TechnicalAnalysisEngine | None = None,
+        quality_engine: AudioQualityIntelligenceEngine | None = None,
+        upgrade_engine: UpgradeEngine | None = None,
+        ws_broadcast: Callable[[dict[str, Any]], Any] | None = None,
     ):
         settings = get_settings()
         self.output_dir = Path(output_dir or settings.DOWNLOAD_DIR)
@@ -219,7 +293,7 @@ class DownloadStudioEngine:
             logs = json.loads(job.logs_json or "[]")
         except Exception:
             logs = []
-        ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+        ts = datetime.now(UTC).strftime("%H:%M:%S")
         logs.append(f"[{ts}] {message}")
         job.logs_json = json.dumps(logs[-100:], ensure_ascii=False)
 
@@ -239,7 +313,15 @@ class DownloadStudioEngine:
 
     def recover_interrupted_jobs(self, session: Session) -> int:
         """Mark jobs left mid-flight from a prior crash/restart as FAILED so they can be retried cleanly."""
-        active_states = ("SEARCHING", "QUEUED", "DOWNLOADING", "CONVERTING", "TAGGING", "ANALYZING", "VALIDATING")
+        active_states = (
+            "SEARCHING",
+            "QUEUED",
+            "DOWNLOADING",
+            "CONVERTING",
+            "TAGGING",
+            "ANALYZING",
+            "VALIDATING",
+        )
         jobs = session.exec(select(DownloadJob).where(DownloadJob.status.in_(active_states))).all()
         count = 0
         for job in jobs:
@@ -247,7 +329,7 @@ class DownloadStudioEngine:
             job.current_stage = "INTERRUPTED"
             job.error_message = "Aplicação reiniciada durante a execução; pronto para retry."
             self._append_log(job, "Job interrompido no restart anterior; marcado para retry.")
-            job.updated_at = datetime.now(timezone.utc)
+            job.updated_at = datetime.now(UTC)
             session.add(job)
             count += 1
         if count:
@@ -257,18 +339,18 @@ class DownloadStudioEngine:
     def enqueue_job(
         self,
         session: Session,
-        track_id: Optional[int],
+        track_id: int | None,
         candidate: CandidateSource,
         profile: str = "ORIGINAL",
-        target_sample_rate_hz: Optional[int] = None,
+        target_sample_rate_hz: int | None = None,
         max_attempts: int = 3,
         allow_downgrade_or_same: bool = False,
-        source_item_id: Optional[str] = None,
+        source_item_id: str | None = None,
         acquisition_mode: str = "manual",
         requires_approval: bool = False,
         approved_by_user: bool = False,
-        estimated_cost_label: Optional[str] = None,
-        license_info: Optional[str] = None,
+        estimated_cost_label: str | None = None,
+        license_info: str | None = None,
     ) -> DownloadJob:
         """Validate upgrade decision and persist a new DownloadJob in SQLite."""
         track = session.get(UnifiedTrack, track_id) if track_id else None
@@ -285,6 +367,28 @@ class DownloadStudioEngine:
         )
 
         initial_status = "AWAITING_APPROVAL" if (requires_approval and not approved_by_user) else "QUEUED"
+        approval_fp = compute_approval_fingerprint(
+            provider=candidate.provider,
+            source_item_id=source_item_id,
+            source_url=candidate.source_url,
+            estimated_cost_label=estimated_cost_label,
+            declared_codec=candidate.codec,
+            declared_bitrate_kbps=candidate.bitrate_kbps,
+            track_id=track_id,
+        )
+        approved_conditions = json.dumps(
+            {
+                "provider": candidate.provider,
+                "source_item_id": source_item_id,
+                "source_url": candidate.source_url,
+                "estimated_cost_label": estimated_cost_label,
+                "declared_codec": candidate.codec,
+                "declared_bitrate_kbps": candidate.bitrate_kbps,
+                "track_id": track_id,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
         job = DownloadJob(
             track_id=track_id,
             provider=candidate.provider,
@@ -295,6 +399,9 @@ class DownloadStudioEngine:
             acquisition_mode=acquisition_mode,
             requires_approval=requires_approval,
             approved_by_user=approved_by_user,
+            approved_at=datetime.now(UTC) if approved_by_user else None,
+            approval_fingerprint=approval_fp,
+            approved_conditions_json=approved_conditions,
             estimated_cost_label=estimated_cost_label,
             license_info=license_info,
             status=initial_status,
@@ -318,69 +425,66 @@ class DownloadStudioEngine:
             job.status = "FAILED"
             job.current_stage = "BLOCKED_BY_UPGRADE_POLICY"
             job.error_message = eval_res.reason
-            job.finished_at = datetime.now(timezone.utc)
+            job.finished_at = datetime.now(UTC)
 
         session.add(job)
         session.commit()
         session.refresh(job)
         return job
 
-    def start_job_background(
-        self, job_id: int, session_factory: Callable[[], Session]
-    ) -> asyncio.Task[Any]:
+    def start_job_background(self, job_id: int, session_factory: Callable[[], Session]) -> asyncio.Task[Any]:
         """Schedule job execution as a background asyncio.Task."""
         task = asyncio.create_task(self.run_job(job_id, session_factory))
         self._running_tasks[job_id] = task
         return task
 
-    def cancel_job(self, job_id: int, session: Session) -> Optional[DownloadJob]:
+    def cancel_job(self, job_id: int, session: Session) -> DownloadJob | None:
         """Signal cancellation for a queued/running job and persist CANCELLED status."""
         ev = self._cancel_events.get(job_id)
         if ev:
             ev.set()
         job = session.get(DownloadJob, job_id)
         if job and job.status not in ("COMPLETED", "CANCELLED"):
-            job.status = "CANCELLED"
-            job.current_stage = "CANCELLED"
-            job.finished_at = datetime.now(timezone.utc)
-            job.updated_at = datetime.now(timezone.utc)
+            transition_job_state(job, "CANCELLED", "CANCELLED")
+            job.finished_at = datetime.now(UTC)
             self._append_log(job, "Cancelamento solicitado pelo usuário.")
             session.add(job)
+            rec = session.exec(select(AcquisitionRecord).where(AcquisitionRecord.download_job_id == job_id)).first()
+            if rec:
+                rec.status = "CANCELLED"
+                rec.updated_at = datetime.now(UTC)
+                session.add(rec)
             session.commit()
             session.refresh(job)
         return job
 
-    def pause_job(self, job_id: int, session: Session) -> Optional[DownloadJob]:
+    def pause_job(self, job_id: int, session: Session) -> DownloadJob | None:
         ev = self._pause_events.get(job_id)
         if ev:
             ev.set()
         job = session.get(DownloadJob, job_id)
         if job and job.status in ("QUEUED", "DOWNLOADING"):
-            job.status = "PAUSED"
-            job.current_stage = "PAUSED"
-            job.updated_at = datetime.now(timezone.utc)
+            transition_job_state(job, "PAUSED", "PAUSED")
             self._append_log(job, "Job pausado.")
             session.add(job)
             session.commit()
             session.refresh(job)
         return job
 
-    def resume_job(self, job_id: int, session: Session) -> Optional[DownloadJob]:
+    def resume_job(self, job_id: int, session: Session) -> DownloadJob | None:
         ev = self._pause_events.get(job_id)
         if ev:
             ev.clear()
         job = session.get(DownloadJob, job_id)
         if job and job.status == "PAUSED":
-            job.status = "DOWNLOADING"
-            job.current_stage = "RESUMED"
-            job.updated_at = datetime.now(timezone.utc)
+            transition_job_state(job, "DOWNLOADING", "RESUMED")
             self._append_log(job, "Job retomado.")
             session.add(job)
             session.commit()
             session.refresh(job)
         return job
 
-    async def run_job(self, job_id: int, session_factory: Callable[[], Session]) -> Optional[DownloadJob]:
+    async def run_job(self, job_id: int, session_factory: Callable[[], Session]) -> DownloadJob | None:
         """Execute full acquisition, validation, conversion, tagging, analysis, and atomic replacement pipeline."""
         cancel_ev = self._cancel_events.setdefault(job_id, asyncio.Event())
         pause_ev = self._pause_events.setdefault(job_id, asyncio.Event())
@@ -399,15 +503,20 @@ class DownloadStudioEngine:
                 if job.status == "FAILED" and job.current_stage == "BLOCKED_BY_UPGRADE_POLICY":
                     return job
 
-                job.started_at = datetime.now(timezone.utc)
+                job.started_at = datetime.now(UTC)
                 job.error_message = None
 
                 attempt = job.attempts
                 while attempt < max(1, job.max_attempts):
                     attempt += 1
                     job.attempts = attempt
-                    staged_path: Optional[Path] = None
-                    converted_path: Optional[Path] = None
+                    staged_path: Path | None = None
+                    converted_path: Path | None = None
+                    replaced_dest: Path | None = None
+                    backup_path_str: str | None = None
+                    old_local: Path | None = None
+                    prev_track_local_path: str | None = None
+                    track: UnifiedTrack | None = None
 
                     try:
                         if cancel_ev.is_set():
@@ -416,12 +525,17 @@ class DownloadStudioEngine:
                         # Stage 1: Acquire into temp
                         job.status = "DOWNLOADING"
                         job.current_stage = "DOWNLOADING"
-                        self._append_log(job, f"Tentativa {attempt}/{job.max_attempts}: adquirindo arquivo para staging temporário.")
+                        self._append_log(
+                            job,
+                            f"Tentativa {attempt}/{job.max_attempts}: adquirindo arquivo para staging temporário.",
+                        )
                         session.add(job)
                         session.commit()
                         await self._emit_progress(job)
 
-                        def _on_dl_prog(pct: float, speed: Optional[float], eta: Optional[float], total_b: Optional[int]) -> None:
+                        def _on_dl_prog(
+                            pct: float, speed: float | None, eta: float | None, total_b: int | None
+                        ) -> None:
                             job.progress = round(pct, 3)
                             job.speed_bps = speed
                             job.eta_sec = eta
@@ -456,7 +570,9 @@ class DownloadStudioEngine:
                         await self._emit_progress(job)
 
                         track = session.get(UnifiedTrack, job.track_id) if job.track_id else None
-                        stem_base = f"{track.artist} - {track.title}" if track else (job.source_label or f"track_{job.id}")
+                        stem_base = (
+                            f"{track.artist} - {track.title}" if track else (job.source_label or f"track_{job.id}")
+                        )
                         safe_stem = self._sanitize_filename(stem_base)
                         conv_dir = self.temp_dir / f"conv_{job.id}"
 
@@ -489,18 +605,23 @@ class DownloadStudioEngine:
                         await self._emit_progress(job)
 
                         if track:
-                            tagged_ok, tag_warns = self.tagging_engine.apply_tags(converted_path, track, preserve_existing=True)
+                            tagged_ok, tag_warns = self.tagging_engine.apply_tags(
+                                converted_path, track, preserve_existing=True
+                            )
                             for w in tag_warns:
                                 self._append_log(job, w)
                             if not tagged_ok:
-                                self._append_log(job, "Aviso: nem todas as tags puderam ser gravadas no container.")
+                                self._append_log(
+                                    job,
+                                    "Aviso: nem todas as tags puderam ser gravadas no container.",
+                                )
 
                         # Stage 5: Backup old file (if replacing) & Atomic Move to destination
                         final_dest = safe_join_path(self.output_dir, converted_path.name)
-                        backup_path_str: Optional[str] = None
+                        backup_path_str = None
                         old_local = Path(track.local_path) if (track and track.local_path) else None
                         if old_local and old_local.exists():
-                            ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                            ts = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
                             bkp = safe_join_path(self.backup_dir, f"{old_local.stem}_{ts}{old_local.suffix}")
                             await asyncio.to_thread(shutil.copy2, old_local, bkp)
                             backup_path_str = str(bkp)
@@ -510,20 +631,19 @@ class DownloadStudioEngine:
                         temp_final = safe_join_path(self.output_dir, f".atomic_{job.id}_{converted_path.name}")
                         await asyncio.to_thread(shutil.move, str(converted_path), str(temp_final))
                         os.replace(temp_final, final_dest)
-                        if old_local and old_local.exists() and old_local.resolve() != final_dest.resolve():
-                            old_local.unlink(missing_ok=True)
+                        replaced_dest = final_dest
 
                         file_sha256 = await asyncio.to_thread(compute_sha256, final_dest)
                         job.file_sha256 = file_sha256
 
                         # Stage 6: Analyze technical + Audio Quality Intelligence & Provenance
-                        job.status = "ANALYZING"
-                        job.current_stage = "QUALITY_ANALYSIS"
+                        transition_job_state(job, "ANALYZING", "QUALITY_ANALYSIS")
                         job.progress = 0.88
                         session.add(job)
                         session.commit()
                         await self._emit_progress(job)
 
+                        prev_track_local_path = str(old_local) if old_local else None
                         if track is None:
                             parsed_artist = "Unknown Artist"
                             parsed_title = job.source_label or safe_stem
@@ -546,7 +666,14 @@ class DownloadStudioEngine:
                             session.commit()
 
                         # Record original acquisition provenance BEFORE running quality intelligence
-                        src_lossy = probe_src.codec_name.lower() in {"mp3", "aac", "opus", "vorbis", "ogg", "m4a"}
+                        src_lossy = probe_src.codec_name.lower() in {
+                            "mp3",
+                            "aac",
+                            "opus",
+                            "vorbis",
+                            "ogg",
+                            "m4a",
+                        }
                         prior_prov = session.exec(
                             select(AudioProvenance).where(AudioProvenance.track_id == track.id)
                         ).first()
@@ -579,7 +706,10 @@ class DownloadStudioEngine:
                             requested_profile=job.profile,
                             origin_classification=origin_cls,
                             evidence=[
-                                f"Adquirido via {job.provider}; origem probe: {probe_src.codec_name} {probe_src.bitrate_kbps} kbps; SHA-256: {file_sha256[:16]}..."
+                                (
+                                    f"Adquirido via {job.provider}; origem probe: {probe_src.codec_name} "
+                                    f"{probe_src.bitrate_kbps} kbps; SHA-256: {file_sha256[:16]}..."
+                                )
                             ],
                         )
                         if prov.original_codec is None:
@@ -593,6 +723,19 @@ class DownloadStudioEngine:
                         prov.declared_metadata_json = json.dumps(declared_meta, ensure_ascii=False)
                         prov.extracted_metadata_json = json.dumps(extracted_meta, ensure_ascii=False)
                         prov.verification_status = "VERIFIED"
+                        prov.authorization_status = "APPROVED" if job.approved_by_user else "AUTHORIZED"
+                        prov.verified_at = datetime.now(UTC)
+                        prov.acquisition_method = job.acquisition_mode
+                        prov.decision_history_json = json.dumps(
+                            [
+                                {
+                                    "decision": job.upgrade_decision,
+                                    "reason": job.upgrade_reason,
+                                    "timestamp": datetime.now(UTC).isoformat(),
+                                }
+                            ],
+                            ensure_ascii=False,
+                        )
                         session.add(prov)
                         session.commit()
 
@@ -631,15 +774,26 @@ class DownloadStudioEngine:
                         # Complete!
                         job.dest_path = str(final_dest)
                         job.final_bytes = final_dest.stat().st_size if final_dest.exists() else None
-                        job.status = "COMPLETED"
-                        job.current_stage = "COMPLETED"
+                        transition_job_state(job, "COMPLETED", "COMPLETED")
                         job.progress = 1.0
                         job.eta_sec = 0.0
-                        job.finished_at = datetime.now(timezone.utc)
-                        job.updated_at = datetime.now(timezone.utc)
+                        job.finished_at = datetime.now(UTC)
                         self._append_log(job, f"Concluído com sucesso: {final_dest.name}")
                         session.add(job)
+                        acq_rec = session.exec(
+                            select(AcquisitionRecord).where(AcquisitionRecord.download_job_id == job.id)
+                        ).first()
+                        if acq_rec:
+                            acq_rec.status = "COMPLETED"
+                            acq_rec.file_sha256 = file_sha256
+                            acq_rec.updated_at = datetime.now(UTC)
+                            session.add(acq_rec)
                         session.commit()
+
+                        # Only unlink superseded local file AFTER atomic DB commit succeeds
+                        if old_local and old_local.exists() and old_local.resolve() != final_dest.resolve():
+                            old_local.unlink(missing_ok=True)
+
                         session.refresh(job)
                         await self._emit_progress(job)
                         return job
@@ -647,6 +801,23 @@ class DownloadStudioEngine:
                     except Exception as exc:
                         err_text = str(exc)
                         self._append_log(job, f"Erro na tentativa {attempt}: {err_text}")
+                        # Rollback destination file if Stage 6 failed after os.replace
+                        if replaced_dest is not None:
+                            if backup_path_str and Path(backup_path_str).exists():
+                                restore_target = old_local if old_local is not None else replaced_dest
+                                await asyncio.to_thread(shutil.copy2, backup_path_str, restore_target)
+                                if replaced_dest.exists() and replaced_dest.resolve() != restore_target.resolve():
+                                    replaced_dest.unlink(missing_ok=True)
+                                if track is not None and prev_track_local_path is not None:
+                                    track.local_path = prev_track_local_path
+                                    session.add(track)
+                                self._append_log(
+                                    job,
+                                    "Rollback automático executado a partir do backup pré-substituição.",
+                                )
+                            elif replaced_dest.exists():
+                                replaced_dest.unlink(missing_ok=True)
+
                         if staged_path and staged_path.exists():
                             staged_path.unlink(missing_ok=True)
                         if converted_path and converted_path.exists():
@@ -656,30 +827,42 @@ class DownloadStudioEngine:
                             shutil.rmtree(conv_dir, ignore_errors=True)
 
                         if cancel_ev.is_set():
-                            job.status = "CANCELLED"
-                            job.current_stage = "CANCELLED"
+                            transition_job_state(job, "CANCELLED", "CANCELLED")
                             job.error_message = "Cancelado pelo usuário."
-                            job.finished_at = datetime.now(timezone.utc)
+                            job.finished_at = datetime.now(UTC)
                             session.add(job)
+                            acq_rec = session.exec(
+                                select(AcquisitionRecord).where(AcquisitionRecord.download_job_id == job.id)
+                            ).first()
+                            if acq_rec:
+                                acq_rec.status = "CANCELLED"
+                                acq_rec.error_message = job.error_message
+                                acq_rec.updated_at = datetime.now(UTC)
+                                session.add(acq_rec)
                             session.commit()
                             await self._emit_progress(job)
                             return job
 
                         if attempt >= max(1, job.max_attempts):
-                            job.status = "FAILED"
-                            job.current_stage = "FAILED"
+                            transition_job_state(job, "FAILED", "FAILED")
                             job.error_message = err_text
-                            job.finished_at = datetime.now(timezone.utc)
-                            job.updated_at = datetime.now(timezone.utc)
+                            job.finished_at = datetime.now(UTC)
                             session.add(job)
+                            acq_rec = session.exec(
+                                select(AcquisitionRecord).where(AcquisitionRecord.download_job_id == job.id)
+                            ).first()
+                            if acq_rec:
+                                acq_rec.status = "FAILED"
+                                acq_rec.error_message = err_text
+                                acq_rec.updated_at = datetime.now(UTC)
+                                session.add(acq_rec)
                             session.commit()
                             await self._emit_progress(job)
                             return job
 
                         # Exponential backoff before retry
                         backoff = min(4.0, 0.25 * (2 ** (attempt - 1)))
-                        job.status = "QUEUED"
-                        job.current_stage = f"RETRY_BACKOFF_{attempt}"
+                        transition_job_state(job, "QUEUED", f"RETRY_BACKOFF_{attempt}")
                         job.error_message = err_text
                         session.add(job)
                         session.commit()

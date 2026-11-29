@@ -1,11 +1,13 @@
 import asyncio
-from pathlib import Path
 import re
-from typing import Optional
+from pathlib import Path
+
 import httpx
 from mutagen.id3 import ID3, TXXX, ID3NoHeaderError
 
 from app.core.models import UnifiedTrack
+from app.core.security import MAX_JSON_HTML_BYTES, build_safe_async_client, safe_async_get
+from app.engines.technical_analysis import _resolve_ffmpeg_binary
 
 
 class MetadataEngine:
@@ -13,39 +15,54 @@ class MetadataEngine:
 
     ITUNES_API = "https://itunes.apple.com/search"
 
-    def __init__(self, target_lufs: float = -14.0, timeout: float = 8.0):
+    def __init__(
+        self,
+        target_lufs: float = -14.0,
+        timeout: float = 8.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ):
         self.target_lufs = target_lufs
         self.timeout = timeout
+        self._transport = transport
 
-    async def fetch_hd_artwork(self, track: UnifiedTrack) -> Optional[str]:
+    async def fetch_hd_artwork(self, track: UnifiedTrack) -> str | None:
         """Fetch ultra high-resolution artwork (1400x1400+) via iTunes Public Search API."""
         term = f"{track.artist} {track.title}".strip()
         params = {"term": term, "entity": "song", "limit": 1}
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with build_safe_async_client(
+            timeout=self.timeout,
+            allowed_hosts={"itunes.apple.com"},
+            transport=self._transport,
+        ) as client:
             try:
-                resp = await client.get(self.ITUNES_API, params=params)
+                resp = await safe_async_get(
+                    client,
+                    self.ITUNES_API,
+                    params=params,
+                    max_redirects=2,
+                    max_bytes=MAX_JSON_HTML_BYTES,
+                    allowed_hosts={"itunes.apple.com"},
+                )
                 if resp.status_code == 200:
                     data = resp.json()
                     results = data.get("results", [])
                     if results:
                         art_100 = results[0].get("artworkUrl100")
                         if art_100:
-                            # Replace 100x100 thumbnail URL with 1400x1400 ultra high-res
-                            hd_url = art_100.replace("100x100bb.jpg", "1400x1400bb.jpg")
-                            return hd_url
+                            return art_100.replace("100x100bb.jpg", "1400x1400bb.jpg")
             except Exception as e:
                 print(f"[MetadataEngine] Error fetching HD cover for '{track.title}': {e}")
 
         return None
 
-    async def calculate_replay_gain(self, file_path: Path) -> Optional[float]:
+    async def calculate_replay_gain(self, file_path: Path) -> float | None:
         """Measure integrated loudness (LUFS) of audio file via FFmpeg EBU R128 filter."""
         if not file_path.exists():
             return None
 
         cmd = [
-            "ffmpeg",
+            _resolve_ffmpeg_binary("ffmpeg"),
             "-nostats",
             "-i",
             str(file_path),

@@ -1,14 +1,14 @@
 from pathlib import Path
 from xml.etree import ElementTree as ET
+
+from app import APP_VERSION
 from app.core.models import Playlist, UnifiedTrack
 
 
 class DjExporter:
     """Exports playlists into Pioneer Rekordbox XML format compatible with Pioneer CDJs, Virtual DJ, and Engine DJ."""
 
-    def export_rekordbox_xml(
-        self, playlist: Playlist, tracks: list[UnifiedTrack], output_path: Path
-    ) -> Path:
+    def export_rekordbox_xml(self, playlist: Playlist, tracks: list[UnifiedTrack], output_path: Path) -> Path:
         """Generate a valid Rekordbox XML collection with BPM, tonal key, and file location."""
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -17,7 +17,7 @@ class DjExporter:
             root,
             "PRODUCT",
             Name="OmniPlaylist",
-            Version="1.0.0",
+            Version=APP_VERSION,
             Company="OmniPlaylist",
         )
 
@@ -25,7 +25,7 @@ class DjExporter:
 
         for idx, t in enumerate(tracks, 1):
             track_id = str(t.id or idx)
-            loc = Path(t.local_path).as_uri() if t.local_path else f"https://streaming/{track_id}"
+            loc = Path(t.local_path).resolve().as_uri() if t.local_path else f"https://streaming/{track_id}"
             duration_sec = str(int((t.duration_ms or 0) / 1000))
 
             ET.SubElement(

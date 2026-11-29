@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Optional
+from dataclasses import dataclass
 
 from pydantic import BaseModel, Field
 
@@ -36,24 +35,27 @@ class CandidateScoreBreakdown(BaseModel):
     title: str
     artist: str
     version_type: str
+    version_compatible: bool = True
     downloadable: bool
     permission_status: PermissionStatus
     requires_payment: bool
     requires_credentials: bool
-    estimated_cost_label: Optional[str] = None
-    license_info: Optional[str] = None
-    declared_codec: Optional[str] = None
-    declared_bitrate_kbps: Optional[int] = None
-    declared_sample_rate_hz: Optional[int] = None
-    declared_bit_depth: Optional[int] = None
+    estimated_cost_label: str | None = None
+    license_info: str | None = None
+    declared_codec: str | None = None
+    declared_bitrate_kbps: int | None = None
+    declared_sample_rate_hz: int | None = None
+    declared_bit_depth: int | None = None
+    measured_spectral_cutoff_hz: float | None = None
+    quality_evidence_type: str = "DECLARED"  # MEASURED, DECLARED, INFERRED
     origin_classification: str = "UNKNOWN_SOURCE"
     suspected_transcode: bool = False
     identity_score: float
     technical_score: float
     reliability_score: float
     total_score: float
-    download_url: Optional[str] = None
-    preview_url: Optional[str] = None
+    download_url: str | None = None
+    preview_url: str | None = None
     explanation: list[str] = Field(default_factory=list)
 
 
@@ -61,10 +63,10 @@ class SourceComparisonResult(BaseModel):
     """Complete multi-source comparison decision for a grouped recording."""
 
     group_key: str
-    best_authorized: Optional[CandidateScoreBreakdown] = None
-    best_free: Optional[CandidateScoreBreakdown] = None
-    best_commercial: Optional[CandidateScoreBreakdown] = None
-    best_quality_overall: Optional[CandidateScoreBreakdown] = None
+    best_authorized: CandidateScoreBreakdown | None = None
+    best_free: CandidateScoreBreakdown | None = None
+    best_commercial: CandidateScoreBreakdown | None = None
+    best_quality_overall: CandidateScoreBreakdown | None = None
     has_authorized_download: bool = False
     selection_reason: str = ""
     ranked_candidates: list[CandidateScoreBreakdown] = Field(default_factory=list)
@@ -76,19 +78,29 @@ class SourceQualityComparator:
     LOSSLESS_CODECS = {"flac", "wav", "aiff", "alac", "pcm", "pcm_s16le", "pcm_s24le", "pcm_f32le"}
     HIGH_LOSSY_CODECS = {"mp3", "aac", "m4a", "ogg", "vorbis", "opus"}
 
-    def __init__(self, weights: Optional[ComparatorWeights] = None):
+    def __init__(self, weights: ComparatorWeights | None = None):
         self.weights = weights or ComparatorWeights()
 
-    def score_technical_quality(self, candidate: NormalizedTrackResult) -> tuple[float, list[str]]:
-        """Score declared technical audio quality and strongly penalize suspected transcodes."""
+    def score_technical_quality(self, candidate: NormalizedTrackResult) -> tuple[float, str, list[str]]:
+        """Score technical audio quality distinguishing MEASURED evidence from DECLARED claims."""
         notes: list[str] = []
         codec = (candidate.declared_codec or "").strip().lower()
-        bitrate = candidate.declared_bitrate_kbps
+        bitrate = candidate.measured_bitrate_kbps or candidate.declared_bitrate_kbps
         sr = candidate.declared_sample_rate_hz
         bd = candidate.declared_bit_depth
+        cutoff = candidate.measured_spectral_cutoff_hz
+
+        evidence_type = (
+            "MEASURED"
+            if (
+                cutoff is not None
+                or candidate.measured_bitrate_kbps is not None
+                or candidate.quality_evidence_type == "MEASURED"
+            )
+            else "DECLARED"
+        )
 
         if not codec and candidate.formats:
-            # Inspect highest format option declared by adapter
             top_fmt = candidate.formats[0]
             codec = (top_fmt.codec or "").strip().lower()
             bitrate = bitrate or top_fmt.bitrate_kbps
@@ -97,76 +109,130 @@ class SourceQualityComparator:
 
         if candidate.is_preview_only or candidate.permission.status == PermissionStatus.PREVIEW_ONLY:
             notes.append("Apenas prévia de catálogo (30s) — não representa faixa completa.")
-            return 15.0, notes
+            return 15.0, "INFERRED", notes
 
         base_score = 45.0
-        if codec in self.LOSSLESS_CODECS:
+        is_lossless_claim = codec in self.LOSSLESS_CODECS
+        is_derivative = any(f.is_derivative for f in candidate.formats)
+
+        if is_lossless_claim:
             base_score = 92.0
             if (bd and bd >= 24) or (sr and sr >= 48000):
-                base_score = 98.0
-                notes.append(f"Áudio lossless Hi-Res declarado ({codec.upper()} {bd or 16}-bit/{sr or 44100}Hz).")
+                base_score = 96.0 if evidence_type == "DECLARED" else 98.0
+                notes.append(f"Áudio lossless ({codec.upper()} {bd or 16}-bit/{sr or 44100}Hz) [{evidence_type}].")
             else:
-                notes.append(f"Áudio lossless declarado ({codec.upper()}).")
+                notes.append(f"Áudio lossless ({codec.upper()}) [{evidence_type}].")
         elif codec in self.HIGH_LOSSY_CODECS:
-            if bitrate and bitrate >= 320:
-                base_score = 82.0
-                notes.append(f"Lossy de alta fidelidade ({codec.upper()} {bitrate} kbps).")
-            elif bitrate and bitrate >= 256:
-                base_score = 74.0
-                notes.append(f"Lossy bom ({codec.upper()} {bitrate} kbps).")
-            elif bitrate and bitrate >= 160:
-                base_score = 62.0
-                notes.append(f"Lossy intermediário ({codec.upper()} {bitrate} kbps).")
-            elif bitrate:
-                base_score = 42.0
-                notes.append(f"Lossy de bitrate baixo ({codec.upper()} {bitrate} kbps).")
+            if codec == "opus":
+                if bitrate and bitrate >= 160:
+                    base_score = 84.0
+                elif bitrate and bitrate >= 128:
+                    base_score = 76.0
+                elif bitrate:
+                    base_score = 54.0
+                else:
+                    base_score = 68.0
+                notes.append(f"Codec Opus ({bitrate or '?'} kbps) [{evidence_type}].")
+            elif codec in ("aac", "m4a", "ogg", "vorbis"):
+                if bitrate and bitrate >= 256:
+                    base_score = 82.0
+                elif bitrate and bitrate >= 192:
+                    base_score = 74.0
+                elif bitrate and bitrate >= 128:
+                    base_score = 60.0
+                elif bitrate:
+                    base_score = 42.0
+                else:
+                    base_score = 58.0
+                notes.append(f"Codec {codec.upper()} ({bitrate or '?'} kbps) [{evidence_type}].")
             else:
-                base_score = 56.0
-                notes.append(f"Codec lossy declarado ({codec.upper()}, bitrate não informado).")
+                # MP3
+                if bitrate and bitrate >= 320:
+                    base_score = 80.0
+                    notes.append(f"MP3 320 kbps [{evidence_type}].")
+                elif bitrate and bitrate >= 256:
+                    base_score = 72.0
+                    notes.append(f"MP3 {bitrate} kbps [{evidence_type}].")
+                elif bitrate and bitrate >= 192:
+                    base_score = 64.0
+                    notes.append(f"MP3 {bitrate} kbps [{evidence_type}].")
+                elif bitrate:
+                    base_score = 40.0
+                    notes.append(f"MP3 bitrate baixo ({bitrate} kbps) [{evidence_type}].")
+                else:
+                    base_score = 54.0
+                    notes.append(f"Codec {codec.upper()} sem bitrate declarado [{evidence_type}].")
         elif codec:
             base_score = 52.0
-            notes.append(f"Codec declarado: {codec.upper()}.")
+            notes.append(f"Codec declarado: {codec.upper()} [{evidence_type}].")
         else:
+            evidence_type = "INFERRED"
             notes.append("Codec técnico não especificado pelo provedor antes da inspeção ffprobe.")
 
-        if (
+        # Measured spectral brickwall cutoff overrides declared lossless / hi-res claim
+        detected_upscale = self._is_detected_upscale(candidate)
+        if detected_upscale:
+            base_score = min(base_score, 44.0)
+            base_score = max(10.0, base_score - (self.weights.transcode_penalty * 0.4))
+            evidence_type = "MEASURED" if cutoff is not None else "INFERRED"
+            notes.append(
+                "Penalizado: transcodificação / derivado lossy empacotado como lossless "
+                "ou corte espectral abaixo de 17.6 kHz."
+            )
+        elif is_derivative and is_lossless_claim:
+            base_score = max(15.0, base_score - 25.0)
+            notes.append("Derivativo de arquivo original; qualidade lossless não garantida.")
+
+        return round(min(100.0, max(0.0, base_score)), 2), evidence_type, notes
+
+    @classmethod
+    def _is_detected_upscale(cls, candidate: NormalizedTrackResult) -> bool:
+        codec = (candidate.declared_codec or "").strip().lower()
+        if not codec and candidate.formats:
+            codec = (candidate.formats[0].codec or "").strip().lower()
+        cutoff = candidate.measured_spectral_cutoff_hz
+        is_lossless_claim = codec in cls.LOSSLESS_CODECS
+        return bool(
             candidate.suspected_transcode
             or candidate.origin_classification in ("SUSPECTED_TRANSCODE", "FAKE_LOSSLESS")
-        ):
-            base_score = max(10.0, base_score - self.weights.transcode_penalty)
-            notes.append(
-                "Penalizado: forte indício de transcodificação / derivado lossy empacotado como lossless."
-            )
+            or (is_lossless_claim and candidate.origin_classification == "LOSSY_SOURCE")
+            or (is_lossless_claim and cutoff is not None and cutoff < 17600.0)
+        )
 
-        return round(min(100.0, max(0.0, base_score)), 2), notes
-
-    def score_identity(self, candidate: NormalizedTrackResult, group: GroupedRecording) -> tuple[float, list[str]]:
+    def score_identity(
+        self, candidate: NormalizedTrackResult, group: GroupedRecording
+    ) -> tuple[float, bool, list[str]]:
         """Score how faithfully the candidate matches the grouped recording and version."""
         notes: list[str] = []
         score = 72.0
 
-        if group.isrc and candidate.isrc and group.isrc.upper() == candidate.isrc.upper():
-            score += 18.0
-            notes.append("ISRC correspondente exatamente ao grupo.")
+        if group.isrc and candidate.isrc:
+            if group.isrc.upper() == candidate.isrc.upper():
+                score += 18.0
+                notes.append("ISRC correspondente exatamente ao grupo.")
+            else:
+                score -= 35.0
+                notes.append("ISRC divergente do grupo.")
         elif group.mbid and candidate.mbid and group.mbid.lower() == candidate.mbid.lower():
             score += 14.0
             notes.append("MusicBrainz Recording ID correspondente.")
 
-        if candidate.version_type == group.version_type:
+        version_compatible = candidate.version_type == group.version_type
+        if version_compatible:
             score += 10.0
         else:
-            score -= 20.0
-            notes.append(f"Divergência de versão ({candidate.version_type} vs {group.version_type}).")
+            score -= 28.0
+            notes.append(f"Divergência de versão musical ({candidate.version_type} vs {group.version_type}).")
 
         if group.duration_ms and candidate.duration_ms:
             diff_sec = abs(group.duration_ms - candidate.duration_ms) / 1000.0
             if diff_sec <= 3.0:
                 score += 4.0
             elif diff_sec > 10.0:
-                score -= 12.0
+                score -= 16.0
                 notes.append(f"Diferença de duração elevada ({diff_sec:.1f}s).")
 
-        return round(min(100.0, max(0.0, score)), 2), notes
+        return round(min(100.0, max(0.0, score)), 2), version_compatible, notes
 
     def score_reliability(self, candidate: NormalizedTrackResult) -> tuple[float, list[str]]:
         """Score source authorization, licensing clarity, and origin trust."""
@@ -193,9 +259,11 @@ class SourceQualityComparator:
             score = 20.0
             notes.append(perm.reason or "Fonte não disponibiliza arquivo completo para download.")
 
-        if candidate.origin_classification == "LOSSLESS_SOURCE":
+        if candidate.origin_classification == "LOSSLESS_SOURCE" and not candidate.suspected_transcode:
             score = min(100.0, score + 8.0)
-        elif candidate.origin_classification == "SUSPECTED_TRANSCODE":
+        elif (
+            candidate.origin_classification in ("SUSPECTED_TRANSCODE", "FAKE_LOSSLESS") or candidate.suspected_transcode
+        ):
             score = max(10.0, score - 25.0)
         elif candidate.origin_classification == "LOSSY_SOURCE":
             score = min(100.0, score + 2.0)
@@ -225,15 +293,11 @@ class SourceQualityComparator:
         breakdowns: list[CandidateScoreBreakdown] = []
 
         for cand in group.candidates:
-            id_score, id_notes = self.score_identity(cand, group)
-            tech_score, tech_notes = self.score_technical_quality(cand)
+            id_score, ver_ok, id_notes = self.score_identity(cand, group)
+            tech_score, ev_type, tech_notes = self.score_technical_quality(cand)
             rel_score, rel_notes = self.score_reliability(cand)
 
-            total = (
-                id_score * w.identity_weight
-                + tech_score * w.technical_weight
-                + rel_score * w.reliability_weight
-            )
+            total = id_score * w.identity_weight + tech_score * w.technical_weight + rel_score * w.reliability_weight
             dl_ok = self.is_candidate_downloadable(cand)
             if dl_ok and cand.permission.status == PermissionStatus.ALLOWED_FREE:
                 total += w.prefer_free_bonus
@@ -247,6 +311,7 @@ class SourceQualityComparator:
                     title=cand.title,
                     artist=cand.artist,
                     version_type=cand.version_type,
+                    version_compatible=ver_ok,
                     downloadable=dl_ok,
                     permission_status=cand.permission.status,
                     requires_payment=cand.requires_payment or cand.permission.requires_payment,
@@ -257,8 +322,10 @@ class SourceQualityComparator:
                     declared_bitrate_kbps=cand.declared_bitrate_kbps,
                     declared_sample_rate_hz=cand.declared_sample_rate_hz,
                     declared_bit_depth=cand.declared_bit_depth,
+                    measured_spectral_cutoff_hz=cand.measured_spectral_cutoff_hz,
+                    quality_evidence_type=ev_type,
                     origin_classification=cand.origin_classification,
-                    suspected_transcode=cand.suspected_transcode,
+                    suspected_transcode=self._is_detected_upscale(cand),
                     identity_score=id_score,
                     technical_score=tech_score,
                     reliability_score=rel_score,
@@ -269,17 +336,22 @@ class SourceQualityComparator:
                 )
             )
 
-        # Sort downloadable first, then by total_score desc
         ranked = sorted(
             breakdowns,
-            key=lambda b: (1 if b.downloadable else 0, b.total_score, b.technical_score),
+            key=lambda b: (
+                1 if b.downloadable else 0,
+                1 if b.version_compatible else 0,
+                b.total_score,
+                b.technical_score,
+            ),
             reverse=True,
         )
-        downloadables = [b for b in ranked if b.downloadable]
+        downloadables = [b for b in ranked if b.downloadable and b.version_compatible]
+        if not downloadables:
+            downloadables = [b for b in ranked if b.downloadable]
         free_list = [b for b in downloadables if b.permission_status == PermissionStatus.ALLOWED_FREE]
         comm_list = [
-            b for b in downloadables
-            if b.permission_status == PermissionStatus.ALLOWED_COMMERCIAL_REQUIRES_APPROVAL
+            b for b in downloadables if b.permission_status == PermissionStatus.ALLOWED_COMMERCIAL_REQUIRES_APPROVAL
         ]
         overall_tech = max(breakdowns, key=lambda b: (b.technical_score, b.total_score)) if breakdowns else None
 
@@ -291,10 +363,13 @@ class SourceQualityComparator:
             reason = (
                 f"Selecionado {best_auth.provider_name} ({(best_auth.declared_codec or 'N/A').upper()}"
                 f"{f' {best_auth.declared_bitrate_kbps} kbps' if best_auth.declared_bitrate_kbps else ''}"
-                f", score {best_auth.total_score})."
+                f", evidência {best_auth.quality_evidence_type}, score {best_auth.total_score})."
             )
         else:
-            reason = "Nenhuma fonte gratuita ou comercial com download autorizado direto disponível neste grupo (apenas catálogo/prévia)."
+            reason = (
+                "Nenhuma fonte gratuita ou comercial com download autorizado direto "
+                "disponível neste grupo (apenas catálogo/prévia)."
+            )
 
         return SourceComparisonResult(
             group_key=group.group_key,

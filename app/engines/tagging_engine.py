@@ -1,9 +1,9 @@
 from pathlib import Path
-from typing import Optional
+
 import mutagen
 from mutagen.easyid3 import EasyID3
 from mutagen.flac import FLAC, Picture
-from mutagen.id3 import APIC, ID3, ID3NoHeaderError, TXXX, USLT
+from mutagen.id3 import APIC, ID3, TXXX, USLT, ID3NoHeaderError
 from mutagen.mp4 import MP4, MP4Cover
 
 from app.core.models import UnifiedTrack
@@ -16,7 +16,7 @@ class TaggingEngine:
         self,
         file_path: Path,
         track: UnifiedTrack,
-        cover_bytes: Optional[bytes] = None,
+        cover_bytes: bytes | None = None,
         preserve_existing: bool = True,
     ) -> tuple[bool, list[str]]:
         """Apply UnifiedTrack metadata, ReplayGain, Camelot, lyrics, and cover art to file_path."""
@@ -44,7 +44,7 @@ class TaggingEngine:
             return False, [f"Falha ao gravar tags: {e}"]
 
     @staticmethod
-    def _set_if_needed(mapping: dict, key: str, value: Optional[str], preserve_existing: bool) -> None:
+    def _set_if_needed(mapping: dict, key: str, value: str | None, preserve_existing: bool) -> None:
         if not value:
             return
         if preserve_existing and mapping.get(key):
@@ -71,7 +71,7 @@ class TaggingEngine:
         self,
         file_path: Path,
         track: UnifiedTrack,
-        cover_bytes: Optional[bytes],
+        cover_bytes: bytes | None,
         preserve_existing: bool,
     ) -> bool:
         if file_path.suffix.lower() == ".mp3":
@@ -96,7 +96,13 @@ class TaggingEngine:
         if track.replay_gain is not None:
             if not (preserve_existing and tags.getall("TXXX:replaygain_track_gain")):
                 tags.delall("TXXX:replaygain_track_gain")
-                tags.add(TXXX(encoding=3, desc="replaygain_track_gain", text=f"{track.replay_gain:+.2f} dB"))
+                tags.add(
+                    TXXX(
+                        encoding=3,
+                        desc="replaygain_track_gain",
+                        text=f"{track.replay_gain:+.2f} dB",
+                    )
+                )
 
         lyrics = track.lyrics_synced or track.lyrics_plain
         if lyrics and not (preserve_existing and tags.getall("USLT")):
@@ -114,7 +120,7 @@ class TaggingEngine:
         self,
         file_path: Path,
         track: UnifiedTrack,
-        cover_bytes: Optional[bytes],
+        cover_bytes: bytes | None,
         preserve_existing: bool,
     ) -> bool:
         flac = FLAC(str(file_path))
@@ -143,14 +149,14 @@ class TaggingEngine:
         self,
         file_path: Path,
         track: UnifiedTrack,
-        cover_bytes: Optional[bytes],
+        cover_bytes: bytes | None,
         preserve_existing: bool,
     ) -> bool:
         mp4 = MP4(str(file_path))
         if mp4.tags is None:
             mp4.add_tags()
 
-        def set_atom(atom: str, val: Optional[str]) -> None:
+        def set_atom(atom: str, val: str | None) -> None:
             if not val:
                 return
             if preserve_existing and mp4.tags.get(atom):

@@ -1,8 +1,9 @@
 import json
 import math
 import re
-from datetime import datetime, timezone
-from typing import Any, Optional
+from datetime import UTC, datetime
+from typing import Any
+
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
@@ -14,10 +15,10 @@ class SequencerConfig(BaseModel):
     """Configuration for whole-playlist Smart Sequencer optimization."""
 
     mode: str = "balanced_dj_flow"  # bpm_progression, energy_progression, harmonic_flow, balanced_dj_flow, custom
-    start_bpm: Optional[float] = None
-    end_bpm: Optional[float] = None
-    start_energy: Optional[float] = Field(default=None, ge=0.0, le=1.0)
-    end_energy: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    start_bpm: float | None = None
+    end_bpm: float | None = None
+    start_energy: float | None = Field(default=None, ge=0.0, le=1.0)
+    end_energy: float | None = Field(default=None, ge=0.0, le=1.0)
     harmonic_priority: float = Field(default=0.8, ge=0.0, le=1.0)
     bpm_tolerance_pct: float = Field(default=6.0, ge=0.5, le=30.0)
     allow_half_time: bool = True
@@ -36,7 +37,7 @@ class DJIntelligenceEngine:
     """Layer 3 DJ Intelligence: Camelot harmony, beatmatching, transition points, and next-track ranking."""
 
     @staticmethod
-    def _parse_camelot(key_or_code: Optional[str]) -> Optional[tuple[int, str]]:
+    def _parse_camelot(key_or_code: str | None) -> tuple[int, str] | None:
         if not key_or_code:
             return None
         code = AudioAnalyzer.normalize_to_camelot(key_or_code)
@@ -52,9 +53,7 @@ class DJIntelligenceEngine:
         return num, letter
 
     @classmethod
-    def camelot_compatibility(
-        cls, key1: Optional[str], key2: Optional[str]
-    ) -> tuple[float, str, bool]:
+    def camelot_compatibility(cls, key1: str | None, key2: str | None) -> tuple[float, str, bool]:
         """Compute Camelot harmonic compatibility score (0.0-1.0), reason, and strict compatibility flag."""
         c1 = cls._parse_camelot(key1)
         c2 = cls._parse_camelot(key2)
@@ -78,9 +77,7 @@ class DJIntelligenceEngine:
         return 0.15, f"Divergência Tonal ({n1}{l1} → {n2}{l2})", False
 
     @staticmethod
-    def bpm_compatibility(
-        bpm1: Optional[float], bpm2: Optional[float]
-    ) -> tuple[float, float, str]:
+    def bpm_compatibility(bpm1: float | None, bpm2: float | None) -> tuple[float, float, str]:
         """Evaluate beatmatching compatibility including half-time and double-time detection.
 
         Returns: (score 0.0-1.0, signed_delta_pct, relation_label)
@@ -119,7 +116,7 @@ class DJIntelligenceEngine:
         return max(0.0, min(1.0, score)), round(best_signed_pct, 2), best_relation
 
     @staticmethod
-    def _parse_json_safe(raw: Optional[str], default: Any) -> Any:
+    def _parse_json_safe(raw: str | None, default: Any) -> Any:
         if not raw:
             return default
         try:
@@ -136,7 +133,7 @@ class DJIntelligenceEngine:
 
     @classmethod
     def suggest_transition_points(
-        cls, current_track: UnifiedTrack, next_track: Optional[UnifiedTrack] = None
+        cls, current_track: UnifiedTrack, next_track: UnifiedTrack | None = None
     ) -> dict[str, Any]:
         """Suggest mix-out point for current_track and mix-in point for next_track using sections & beatgrid."""
         curr_sections = cls._parse_json_safe(current_track.sections_json, [])
@@ -241,10 +238,7 @@ class DJIntelligenceEngine:
             tags_score = self.tag_affinity(current_track, cand)
 
             total_score = round(
-                0.40 * harmonic_score
-                + 0.35 * bpm_score
-                + 0.15 * energy_score
-                + 0.10 * tags_score,
+                0.40 * harmonic_score + 0.35 * bpm_score + 0.15 * energy_score + 0.10 * tags_score,
                 3,
             )
 
@@ -284,7 +278,12 @@ class DJIntelligenceEngine:
         elif config.mode == "harmonic_flow":
             wh, wb, we, wt = 0.58, 0.25, 0.10, 0.07
         elif config.mode == "custom":
-            wh, wb, we, wt = config.weight_harmonic, config.weight_bpm, config.weight_energy, config.weight_tags
+            wh, wb, we, wt = (
+                config.weight_harmonic,
+                config.weight_bpm,
+                config.weight_energy,
+                config.weight_tags,
+            )
         else:
             wh = config.weight_harmonic * (0.5 + 0.5 * config.harmonic_priority)
             wb, we, wt = config.weight_bpm, config.weight_energy, config.weight_tags
@@ -351,7 +350,13 @@ class DJIntelligenceEngine:
             artist_penalty = 0.18
             alerts.append(f"Artista consecutivo repetido ({b.artist}).")
 
-        total_score = round(max(0.0, min(1.0, wh * h_score + wb * b_score + we * e_score + wt * t_score - artist_penalty)), 3)
+        total_score = round(
+            max(
+                0.0,
+                min(1.0, wh * h_score + wb * b_score + we * e_score + wt * t_score - artist_penalty),
+            ),
+            3,
+        )
         trans_pts = self.suggest_transition_points(a, b)
 
         # Data-backed human explanation
@@ -374,7 +379,8 @@ class DJIntelligenceEngine:
         if t_score > 0.55:
             parts.append("afinidade de gênero/tags")
 
-        justification = f"Transição {'recomendada' if total_score >= 0.7 else 'aceitável' if total_score >= 0.5 else 'desafiadora'}: " + ", ".join(parts) + "."
+        grade = "recomendada" if total_score >= 0.7 else "aceitável" if total_score >= 0.5 else "desafiadora"
+        justification = f"Transição {grade}: " + ", ".join(parts) + "."
         delta_bpm = round((b.bpm - a.bpm), 2) if (a.bpm and b.bpm) else None
 
         return {
@@ -400,17 +406,20 @@ class DJIntelligenceEngine:
             "mix_in_sec": trans_pts["mix_in_sec"],
         }
 
-    def generate_sequence(
-        self, tracks: list[UnifiedTrack], config: Optional[SequencerConfig] = None
-    ) -> dict[str, Any]:
-        """Optimize full playlist order considering global context, targets, constraints, and transition explainability."""
+    def generate_sequence(self, tracks: list[UnifiedTrack], config: SequencerConfig | None = None) -> dict[str, Any]:
+        """Optimize full playlist order considering global context, targets, constraints & explainability."""
         cfg = config or SequencerConfig()
         forbidden = set(cfg.forbidden_track_ids)
         pool = [t for t in tracks if t.id not in forbidden]
         warnings: list[str] = []
 
         if not pool:
-            return {"ordered_tracks": [], "transitions": [], "average_score": 0.0, "warnings": ["Nenhuma faixa elegível após aplicar restrições."]}
+            return {
+                "ordered_tracks": [],
+                "transitions": [],
+                "average_score": 0.0,
+                "warnings": ["Nenhuma faixa elegível após aplicar restrições."],
+            }
 
         if len(pool) == 1:
             return {"ordered_tracks": pool, "transitions": [], "average_score": 1.0, "warnings": []}
@@ -489,7 +498,7 @@ class DJIntelligenceEngine:
 
     def apply_sequence_to_playlist(
         self, session: Session, playlist_id: int, ordered_track_ids: list[int]
-    ) -> Optional[Playlist]:
+    ) -> Playlist | None:
         """Persist sequenced order to PlaylistTrackLink while preserving original order for rollback."""
         pl = session.get(Playlist, playlist_id)
         if not pl:
@@ -518,7 +527,7 @@ class DJIntelligenceEngine:
                 session.add(lnk)
                 pos += 1
 
-        pl.updated_at = datetime.now(timezone.utc)
+        pl.updated_at = datetime.now(UTC)
         session.add(pl)
         session.commit()
         session.refresh(pl)
@@ -534,9 +543,7 @@ class DJIntelligenceEngine:
         except Exception:
             return False, []
 
-        links = session.exec(
-            select(PlaylistTrackLink).where(PlaylistTrackLink.playlist_id == playlist_id)
-        ).all()
+        links = session.exec(select(PlaylistTrackLink).where(PlaylistTrackLink.playlist_id == playlist_id)).all()
         by_tid = {lnk.track_id: lnk for lnk in links}
         pos = 0
         seen: set[int] = set()
@@ -552,7 +559,7 @@ class DJIntelligenceEngine:
                 session.add(lnk)
                 pos += 1
 
-        pl.updated_at = datetime.now(timezone.utc)
+        pl.updated_at = datetime.now(UTC)
         session.add(pl)
         session.commit()
         return True, orig_ids
@@ -583,7 +590,8 @@ class DJIntelligenceEngine:
                     "band": "low",
                     "suggested_db": -10.0,
                     "reason": (
-                        f"Sobreposição elevada de graves (Deck A {int(bass_a * 100)}% vs Deck B {int(bass_b * 100)}% na faixa 20–250 Hz). "
+                        f"Sobreposição elevada de graves (Deck A {int(bass_a * 100)}% vs "
+                        f"Deck B {int(bass_b * 100)}% na faixa 20–250 Hz). "
                         "Reduza o Low do Deck B durante o Mix-In para evitar embolamento e excesso de pico."
                     ),
                 }
@@ -612,7 +620,10 @@ class DJIntelligenceEngine:
                     "target_deck": "B",
                     "band": "high",
                     "suggested_db": -4.0,
-                    "reason": "Ambas as faixas possuem alta densidade de agudos (4–20 kHz); suavizar High no Deck B evita sibilância na entrada.",
+                    "reason": (
+                        "Ambas as faixas possuem alta densidade de agudos (4–20 kHz); "
+                        "suavizar High no Deck B evita sibilância na entrada."
+                    ),
                 }
             )
 
@@ -625,7 +636,7 @@ class DJIntelligenceEngine:
         deck_a_pitch: float = 1.0,
         deck_b_pitch: float = 1.0,
     ) -> dict[str, Any]:
-        """Compute comprehensive Deck A -> Deck B transition telemetry, bass overlap, clipping estimate, and EQ Assist."""
+        """Compute Deck A -> Deck B transition telemetry, bass overlap, clipping estimate & EQ Assist."""
         eff_bpm_a = round(track_a.bpm * deck_a_pitch, 2) if track_a.bpm else None
         eff_bpm_b = round(track_b.bpm * deck_b_pitch, 2) if track_b.bpm else None
         delta_bpm = round(eff_bpm_b - eff_bpm_a, 2) if (eff_bpm_a and eff_bpm_b) else None
@@ -663,13 +674,13 @@ class DJIntelligenceEngine:
             conflicting_bands.append("Agudos (4–20 kHz)")
 
         # Combined peak estimate (non-assertive: depends on phase, gain, and overlap moment)
-        estimated_combined_peak_dbfs: Optional[float] = None
+        estimated_combined_peak_dbfs: float | None = None
         clipping_risk_note = "Dados de True Peak insuficientes para estimar soma de sinais."
         if track_a.true_peak_dbfs is not None and track_b.true_peak_dbfs is not None:
             lin_a = 10.0 ** (track_a.true_peak_dbfs / 20.0)
             lin_b = 10.0 ** (track_b.true_peak_dbfs / 20.0)
             # RMS-like uncorrelated sum estimate (+3 dB style) rather than worst-case coherent +6 dB
-            rms_sum = math.sqrt(lin_a ** 2 + lin_b ** 2)
+            rms_sum = math.sqrt(lin_a**2 + lin_b**2)
             estimated_combined_peak_dbfs = round(20.0 * math.log10(max(1e-6, rms_sum)), 2)
             clipping_risk_note = (
                 "Estimativa baseada em soma não-correlacionada de True Peak; a ocorrência real de clipping "
@@ -683,10 +694,14 @@ class DJIntelligenceEngine:
             alerts.append(f"Divergência harmônica ({h_reason}).")
             risk = "MEDIUM"
         if eff_bpm_a and eff_bpm_b and abs(delta_bpm_pct) > 6.0:
-            alerts.append(f"Diferença de BPM elevada ({delta_bpm_pct:+.1f}%); considere usar Sync ou transição por breakdown.")
+            alerts.append(
+                f"Diferença de BPM elevada ({delta_bpm_pct:+.1f}%); considere usar Sync ou transição por breakdown."
+            )
             risk = "HIGH"
         if estimated_combined_peak_dbfs is not None and estimated_combined_peak_dbfs > 0.0:
-            alerts.append(f"Pico combinado estimado de {estimated_combined_peak_dbfs:+.2f} dBFS sem atenuação de EQ/trim.")
+            alerts.append(
+                f"Pico combinado estimado de {estimated_combined_peak_dbfs:+.2f} dBFS sem atenuação de EQ/trim."
+            )
             risk = "HIGH" if risk != "LOW" else "MEDIUM"
         if conflicting_bands:
             alerts.append(f"Sobreposição espectral provável em: {', '.join(conflicting_bands)}.")
@@ -726,11 +741,12 @@ class DJIntelligenceEngine:
     def compare_track_versions(
         track_a: UnifiedTrack,
         track_b: UnifiedTrack,
-        prov_a: Optional[AudioProvenance] = None,
-        prov_b: Optional[AudioProvenance] = None,
+        prov_a: AudioProvenance | None = None,
+        prov_b: AudioProvenance | None = None,
     ) -> dict[str, Any]:
         """Structured A/B technical & provenance quality comparison between two track versions."""
-        def _snapshot(t: UnifiedTrack, p: Optional[AudioProvenance]) -> dict[str, Any]:
+
+        def _snapshot(t: UnifiedTrack, p: AudioProvenance | None) -> dict[str, Any]:
             return {
                 "track_id": t.id,
                 "title": t.title,
@@ -746,7 +762,8 @@ class DJIntelligenceEngine:
                 "spectral_cutoff_hz": t.spectral_cutoff_hz,
                 "clipping_count": t.clipping_count,
                 "upscale_status": t.upscale_status,
-                "source_classification": (p.origin_classification if p else t.source_classification) or "UNKNOWN_SOURCE",
+                "source_classification": (p.origin_classification if p else t.source_classification)
+                or "UNKNOWN_SOURCE",
                 "car_audio_score": t.car_audio_score,
                 "local_path": t.local_path,
             }
@@ -771,8 +788,16 @@ class DJIntelligenceEngine:
             if snap_a[field_name] != snap_b[field_name]:
                 differences.append(f"{label}: A = {snap_a[field_name]} vs B = {snap_b[field_name]}")
 
-        score_a = (track_a.car_audio_score or 0.0) + (20.0 if snap_a["source_classification"] == "LOSSLESS_SOURCE" else 0.0) - (30.0 if track_a.is_preview else 0.0)
-        score_b = (track_b.car_audio_score or 0.0) + (20.0 if snap_b["source_classification"] == "LOSSLESS_SOURCE" else 0.0) - (30.0 if track_b.is_preview else 0.0)
+        score_a = (
+            (track_a.car_audio_score or 0.0)
+            + (20.0 if snap_a["source_classification"] == "LOSSLESS_SOURCE" else 0.0)
+            - (30.0 if track_a.is_preview else 0.0)
+        )
+        score_b = (
+            (track_b.car_audio_score or 0.0)
+            + (20.0 if snap_b["source_classification"] == "LOSSLESS_SOURCE" else 0.0)
+            - (30.0 if track_b.is_preview else 0.0)
+        )
         recommended_id = track_a.id if score_a >= score_b else track_b.id
 
         return {

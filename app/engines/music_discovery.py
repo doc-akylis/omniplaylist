@@ -1,7 +1,8 @@
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Optional
+from datetime import UTC, datetime
+from typing import Any
+
 from sqlmodel import Session, select
 
 from app.core.models import UnifiedTrack, UserHistory
@@ -32,23 +33,21 @@ class MusicDiscoveryEngine:
         session: Session,
         track_id: int,
         event_type: str,  # "played", "recommended", "added", "rejected"
-        notes: Optional[str] = None,
+        notes: str | None = None,
     ) -> None:
         """Register a user interaction event in history for recommendation training."""
         entry = UserHistory(
             track_id=track_id,
             event_type=event_type,
             notes=notes,
-            timestamp=datetime.now(timezone.utc),
+            timestamp=datetime.now(UTC),
         )
         session.add(entry)
         session.commit()
 
     def get_rejected_track_ids(self, session: Session) -> set[int]:
         """Fetch IDs of tracks previously rejected by user."""
-        rejected = session.exec(
-            select(UserHistory.track_id).where(UserHistory.event_type == "rejected")
-        ).all()
+        rejected = session.exec(select(UserHistory.track_id).where(UserHistory.event_type == "rejected")).all()
         return {tid for tid in rejected if tid}
 
     def get_user_taste_profile(self, library_tracks: list[UnifiedTrack], session: Session) -> dict[str, Any]:
@@ -111,9 +110,7 @@ class MusicDiscoveryEngine:
         sorted_tracks = sorted(library_tracks, key=lambda t: t.play_count or 0)
         return sorted_tracks[:limit]
 
-    async def get_external_recommendations(
-        self, seed_artists: list[str], limit: int = 15
-    ) -> list[UnifiedTrack]:
+    async def get_external_recommendations(self, seed_artists: list[str], limit: int = 15) -> list[UnifiedTrack]:
         """Fetch fresh external suggestions from Deezer without requiring authentication."""
         results: list[UnifiedTrack] = []
         seen_titles = set()
@@ -147,7 +144,9 @@ class MusicDiscoveryEngine:
             sections.append(
                 DiscoverySection(
                     title="Você Provavelmente Vai Gostar",
-                    description=f"Baseado no seu gosto por {taste['favorite_artists'][:2]} e {taste['favorite_genres'][:2]}.",
+                    description=(
+                        f"Baseado no seu gosto por {taste['favorite_artists'][:2]} e {taste['favorite_genres'][:2]}."
+                    ),
                     tracks=recommended,
                 )
             )

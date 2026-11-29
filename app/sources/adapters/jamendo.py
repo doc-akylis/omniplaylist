@@ -1,8 +1,10 @@
-from typing import Any, Optional
+from typing import Any
+
 import httpx
 
 from app.config import get_settings
 from app.core.matcher import TrackMatcher
+from app.core.security import build_safe_async_client
 from app.providers.rate_limiter import AsyncRateLimiter
 from app.sources.base import (
     DownloadPermission,
@@ -23,10 +25,10 @@ class JamendoAdapter(ProviderAdapter):
 
     def __init__(
         self,
-        client_id: Optional[str] = None,
+        client_id: str | None = None,
         timeout: float = 8.0,
-        rate_limiter: Optional[AsyncRateLimiter] = None,
-        transport: Optional[httpx.AsyncBaseTransport] = None,
+        rate_limiter: AsyncRateLimiter | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.client_id = client_id if client_id is not None else get_settings().JAMENDO_CLIENT_ID
         self.timeout = timeout
@@ -53,14 +55,14 @@ class JamendoAdapter(ProviderAdapter):
             formats=["MP3 (VBR/320)", "OGG", "FLAC (quando habilitado)"],
             rate_limit_info="Requer JAMENDO_CLIENT_ID gratuito (portal dev Jamendo).",
             cost_info="Gratuito para uso pessoal/CC; licenciamento comercial via Jamendo Licensing",
-            restrictions="Presença de licença CC NÃO garante download; exige audiodownload_allowed=true e URL audiodownload válida.",
+            restrictions=(
+                "Presença de licença CC NÃO garante download; "
+                "exige audiodownload_allowed=true e URL audiodownload válida."
+            ),
         )
 
     def _build_client(self) -> httpx.AsyncClient:
-        kwargs: dict[str, Any] = {"timeout": self.timeout}
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-        return httpx.AsyncClient(**kwargs)
+        return build_safe_async_client(timeout=self.timeout, transport=self._transport)
 
     async def search_tracks(
         self, query: str, limit: int = 10, search_type: str = "track"
@@ -146,11 +148,22 @@ class JamendoAdapter(ProviderAdapter):
 
     async def health_check(self) -> dict[str, Any]:
         if not self.is_configured():
-            return {"ok": False, "status": "requires_credentials", "detail": "Configure JAMENDO_CLIENT_ID"}
+            return {
+                "ok": False,
+                "status": "requires_credentials",
+                "detail": "Configure JAMENDO_CLIENT_ID",
+            }
         try:
             async with self._build_client() as client:
-                r = await client.get(f"{self.BASE_URL}/tracks/", params={"client_id": self.client_id.strip(), "format": "json", "limit": 1})
+                r = await client.get(
+                    f"{self.BASE_URL}/tracks/",
+                    params={"client_id": self.client_id.strip(), "format": "json", "limit": 1},
+                )
                 ok = r.status_code == 200
-                return {"ok": ok, "status": "active" if ok else f"http_{r.status_code}", "detail": "Jamendo API v3.0 conectada"}
+                return {
+                    "ok": ok,
+                    "status": "active" if ok else f"http_{r.status_code}",
+                    "detail": "Jamendo API v3.0 conectada",
+                }
         except Exception as e:
             return {"ok": False, "status": "unreachable", "detail": str(e)}

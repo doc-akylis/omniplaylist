@@ -1,10 +1,10 @@
 import asyncio
-from dataclasses import dataclass
-import json
-from pathlib import Path
 import re
 import shutil
-from typing import Any, Optional
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
 import mutagen
 from mutagen.flac import FLAC
 from mutagen.mp3 import MP3
@@ -20,7 +20,7 @@ class AudioTechnicalInfo:
     codec: str
     bitrate_kbps: int
     sample_rate_hz: int
-    bit_depth: Optional[int]
+    bit_depth: int | None
     channels: int
     duration_sec: float
     file_size_bytes: int
@@ -196,8 +196,8 @@ class AudioQualityEngine:
         src_file: Path,
         dest_dir: Path,
         profile: dict[str, Any],
-        track_meta: Optional[UnifiedTrack] = None,
-    ) -> tuple[Optional[Path], list[str]]:
+        track_meta: UnifiedTrack | None = None,
+    ) -> tuple[Path | None, list[str]]:
         """Convert audio file adhering strictly to a quality profile without claiming fake quality improvement."""
         warnings: list[str] = []
         if not src_file.exists():
@@ -213,7 +213,8 @@ class AudioQualityEngine:
         if origin_info.bitrate_kbps and origin_info.bitrate_kbps < 192 and target_bitrate == "320k":
             warnings.append(
                 f"Aviso de Qualidade: A origem possui apenas {origin_info.bitrate_kbps} kbps. "
-                "A conversão para 320 kbps preserva compatibilidade, mas NÃO recupera informações perdidas na gravação original."
+                "A conversão para 320 kbps preserva compatibilidade, mas NÃO recupera informações "
+                "perdidas na gravação original."
             )
 
         if origin_info.codec == "mp3" and target_fmt in ["wav", "flac"]:
@@ -275,7 +276,12 @@ class AudioQualityEngine:
             "corrupted_files": 0,
             "suspect_files": 0,
             "codec_distribution": {},
-            "bitrate_distribution": {"Baixo (<128k)": 0, "Médio (128k-256k)": 0, "Alto (320k)": 0, "Lossless": 0},
+            "bitrate_distribution": {
+                "Baixo (<128k)": 0,
+                "Médio (128k-256k)": 0,
+                "Alto (320k)": 0,
+                "Lossless": 0,
+            },
             "issues": [],
         }
 
@@ -289,25 +295,29 @@ class AudioQualityEngine:
 
             if info.is_corrupted:
                 report["corrupted_files"] += 1
-                report["issues"].append({
-                    "track_id": t.id,
-                    "title": t.title,
-                    "artist": t.artist,
-                    "type": "Corrompido",
-                    "details": "; ".join(info.quality_notes),
-                })
+                report["issues"].append(
+                    {
+                        "track_id": t.id,
+                        "title": t.title,
+                        "artist": t.artist,
+                        "type": "Corrompido",
+                        "details": "; ".join(info.quality_notes),
+                    }
+                )
             else:
                 report["valid_files"] += 1
 
             if info.is_upscaling_suspect or info.codec_extension_mismatch:
                 report["suspect_files"] += 1
-                report["issues"].append({
-                    "track_id": t.id,
-                    "title": t.title,
-                    "artist": t.artist,
-                    "type": "Suspeito",
-                    "details": "; ".join(info.quality_notes),
-                })
+                report["issues"].append(
+                    {
+                        "track_id": t.id,
+                        "title": t.title,
+                        "artist": t.artist,
+                        "type": "Suspeito",
+                        "details": "; ".join(info.quality_notes),
+                    }
+                )
 
             # Bitrate distribution
             if info.codec in ["flac", "pcm", "wav"]:

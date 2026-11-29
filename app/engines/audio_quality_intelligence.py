@@ -1,9 +1,11 @@
 import asyncio
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
 import json
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any
+
 import librosa
 import numpy as np
 from scipy import signal
@@ -12,7 +14,18 @@ from sqlmodel import Session, select
 from app.core.models import AudioProcessingHistory, AudioProvenance, UnifiedTrack
 from app.engines.technical_analysis import TechnicalAnalysisEngine
 
-LOSSLESS_CODECS = {"flac", "alac", "wav", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "aiff", "ape", "wavpack"}
+LOSSLESS_CODECS = {
+    "flac",
+    "alac",
+    "wav",
+    "pcm_s16le",
+    "pcm_s24le",
+    "pcm_s32le",
+    "pcm_f32le",
+    "aiff",
+    "ape",
+    "wavpack",
+}
 LOSSY_CODECS = {"mp3", "aac", "opus", "vorbis", "ogg", "m4a", "wma"}
 
 # Documented descriptive frequency band limits (Hz)
@@ -47,7 +60,7 @@ class CarAudioWeights:
 class SpectralQualityResult:
     """Result of STFT/Welch spectral cutoff, fake upscale heuristic, and 4-band profile."""
 
-    spectral_cutoff_hz: Optional[float]
+    spectral_cutoff_hz: float | None
     nyquist_hz: float
     upscale_status: str  # VERIFIED_LOSSLESS_SOURCE, VERIFIED_LOSSY_SOURCE, LIKELY_UPSCALE, SUSPECTED_UPSCALE, UNKNOWN
     confidence: float
@@ -62,21 +75,21 @@ class SpectralQualityResult:
 
 
 class AudioQualityIntelligenceEngine:
-    """Unified Audio Quality Intelligence: provenance, origin, fake upscale detection, bass profile, and Car Audio score."""
+    """Unified Audio Quality Intelligence: provenance, upscale detection, bass profile & Car Audio score."""
 
     ENGINE_NAME = "AudioQualityIntelligenceEngine"
-    ENGINE_VERSION = "2.1.0"
+    ENGINE_VERSION = "2.2.0"
 
     def __init__(
         self,
-        tech_engine: Optional[TechnicalAnalysisEngine] = None,
-        weights: Optional[CarAudioWeights] = None,
+        tech_engine: TechnicalAnalysisEngine | None = None,
+        weights: CarAudioWeights | None = None,
     ):
         self.tech_engine = tech_engine or TechnicalAnalysisEngine()
         self.weights = weights or CarAudioWeights()
 
     @staticmethod
-    def _is_lossless_codec(codec: Optional[str]) -> Optional[bool]:
+    def _is_lossless_codec(codec: str | None) -> bool | None:
         if not codec:
             return None
         c = codec.strip().lower()
@@ -89,9 +102,9 @@ class AudioQualityIntelligenceEngine:
     @classmethod
     def classify_origin(
         cls,
-        codec: Optional[str],
-        provenance: Optional[AudioProvenance] = None,
-        upscale_status: Optional[str] = None,
+        codec: str | None,
+        provenance: AudioProvenance | None = None,
+        upscale_status: str | None = None,
     ) -> str:
         """Classify true origin quality without confusing container format with source fidelity."""
         if provenance and provenance.origin_classification in ("LOSSLESS_SOURCE", "LOSSY_SOURCE"):
@@ -113,10 +126,10 @@ class AudioQualityIntelligenceEngine:
     def _analyze_spectrum_sync(
         cls,
         file_path: Path,
-        codec: Optional[str],
-        bitrate_kbps: Optional[int],
-        prior_origin: Optional[str] = None,
-    ) -> Optional[SpectralQualityResult]:
+        codec: str | None,
+        bitrate_kbps: int | None,
+        prior_origin: str | None = None,
+    ) -> SpectralQualityResult | None:
         """Run non-blocking STFT/Welch spectral analysis in a worker thread."""
         if not file_path.exists():
             return None
@@ -142,7 +155,6 @@ class AudioQualityIntelligenceEngine:
         nperseg = min(4096, len(y))
         freqs, psd = signal.welch(y, fs=sr, nperseg=nperseg, window="hann", scaling="spectrum")
         psd = np.maximum(psd, 1e-18)
-        psd_db = 10.0 * np.log10(psd)
 
         def band_power(low_hz: float, high_hz: float) -> float:
             mask = (freqs >= low_hz) & (freqs < min(high_hz, nyquist))
@@ -185,7 +197,7 @@ class AudioQualityIntelligenceEngine:
         if np.any(below_band) and np.any(above_band):
             cliff_drop_db = float(np.max(smoothed_db[below_band]) - np.max(smoothed_db[above_band]))
 
-        # Check active mid-high content (4-10 kHz) to distinguish acoustic/low-treble instruments from brickwall transcodes
+        # Check active mid-high content (4-10 kHz) to distinguish acoustic tracks from brickwall transcodes
         mid_high_mask = (freqs >= 4000.0) & (freqs <= min(10000.0, nyquist))
         mid_high_db = float(np.max(smoothed_db[mid_high_mask])) if np.any(mid_high_mask) else -120.0
         has_rich_upper_mids = (ref_db - mid_high_db) < 38.0
@@ -208,7 +220,9 @@ class AudioQualityIntelligenceEngine:
             upscale_status = "LIKELY_UPSCALE"
             confidence = 0.95
             is_fake = True
-            evidence.append("Proveniência registrada indica origem originalmente lossy convertida para container lossless.")
+            evidence.append(
+                "Proveniência registrada indica origem originalmente lossy convertida para container lossless."
+            )
         elif is_lossless is False:
             upscale_status = "VERIFIED_LOSSY_SOURCE"
             confidence = 0.95
@@ -260,7 +274,7 @@ class AudioQualityIntelligenceEngine:
         self,
         track: UnifiedTrack,
         origin_classification: str,
-        spectral: Optional[SpectralQualityResult] = None,
+        spectral: SpectralQualityResult | None = None,
     ) -> dict[str, Any]:
         """Compute explainable Car Audio technical readiness score (0-100) without penalizing low sub-bass."""
         w = self.weights
@@ -270,60 +284,160 @@ class AudioQualityIntelligenceEngine:
 
         if track.is_corrupted:
             score -= w.corrupted_penalty
-            penalties.append({"criterion": "file_integrity", "points": -w.corrupted_penalty, "reason": "Arquivo corrompido ou ilegível."})
+            penalties.append(
+                {
+                    "criterion": "file_integrity",
+                    "points": -w.corrupted_penalty,
+                    "reason": "Arquivo corrompido ou ilegível.",
+                }
+            )
 
-        is_prev = bool(track.is_preview or (track.duration_ms and track.duration_ms < 45000 and track.preview_url and not track.local_path))
+        is_prev = bool(
+            track.is_preview
+            or (track.duration_ms and track.duration_ms < 45000 and track.preview_url and not track.local_path)
+        )
+
+        has_technical_measurements = any(
+            v is not None
+            for v in (
+                spectral,
+                track.analyzed_at,
+                track.true_peak_dbfs,
+                track.dynamic_range_db,
+                track.integrated_lufs,
+            )
+        )
+        if not track.is_corrupted and not is_prev and not track.local_path and not has_technical_measurements:
+            return {
+                "car_audio_score": None,
+                "car_audio_status": "UNAVAILABLE",
+                "car_audio_ready": False,
+                "measurement_state": "UNAVAILABLE",
+                "penalties": [],
+                "positives": [],
+                "weights_version": self.ENGINE_VERSION,
+            }
+
         if is_prev:
             score -= w.preview_penalty
-            penalties.append({"criterion": "preview_only", "points": -w.preview_penalty, "reason": "Apenas prévia de catálogo (não é arquivo completo)."})
+            penalties.append(
+                {
+                    "criterion": "preview_only",
+                    "points": -w.preview_penalty,
+                    "reason": "Apenas prévia de catálogo (não é arquivo completo).",
+                }
+            )
 
         clips = track.clipping_count or 0
         if clips > 50:
             score -= w.severe_clipping_penalty
-            penalties.append({"criterion": "clipping", "points": -w.severe_clipping_penalty, "reason": f"Clipping severo detectado ({clips} amostras)."})
+            penalties.append(
+                {
+                    "criterion": "clipping",
+                    "points": -w.severe_clipping_penalty,
+                    "reason": f"Clipping severo detectado ({clips} amostras).",
+                }
+            )
         elif clips > 0:
             score -= w.moderate_clipping_penalty
-            penalties.append({"criterion": "clipping", "points": -w.moderate_clipping_penalty, "reason": f"Clipping leve detectado ({clips} amostras)."})
+            penalties.append(
+                {
+                    "criterion": "clipping",
+                    "points": -w.moderate_clipping_penalty,
+                    "reason": f"Clipping leve detectado ({clips} amostras).",
+                }
+            )
         elif track.analyzed_at is not None:
             positives.append("Zero amostras de clipping detectadas pelo FFmpeg.")
 
         if track.true_peak_dbfs is not None:
             if track.true_peak_dbfs > 0.0:
                 score -= w.true_peak_over_zero_penalty
-                penalties.append({"criterion": "true_peak", "points": -w.true_peak_over_zero_penalty, "reason": f"True Peak acima de 0 dBFS ({track.true_peak_dbfs:.2f} dBFS) pode distorcer DACs automotivos."})
+                penalties.append(
+                    {
+                        "criterion": "true_peak",
+                        "points": -w.true_peak_over_zero_penalty,
+                        "reason": (
+                            f"True Peak acima de 0 dBFS ({track.true_peak_dbfs:.2f} dBFS) "
+                            "pode distorcer DACs automotivos."
+                        ),
+                    }
+                )
             elif track.true_peak_dbfs > -0.3:
                 score -= w.true_peak_hot_penalty
-                penalties.append({"criterion": "true_peak", "points": -w.true_peak_hot_penalty, "reason": f"True Peak muito próximo de 0 dBFS ({track.true_peak_dbfs:.2f} dBFS)."})
+                penalties.append(
+                    {
+                        "criterion": "true_peak",
+                        "points": -w.true_peak_hot_penalty,
+                        "reason": f"True Peak muito próximo de 0 dBFS ({track.true_peak_dbfs:.2f} dBFS).",
+                    }
+                )
             else:
                 positives.append(f"Headroom seguro de True Peak ({track.true_peak_dbfs:.2f} dBFS).")
 
         if track.dynamic_range_db is not None:
             if track.dynamic_range_db < 4.0:
                 score -= w.low_dynamic_range_penalty
-                penalties.append({"criterion": "dynamic_range", "points": -w.low_dynamic_range_penalty, "reason": f"Dynamic Range muito comprimido ({track.dynamic_range_db:.1f} dB)."})
+                penalties.append(
+                    {
+                        "criterion": "dynamic_range",
+                        "points": -w.low_dynamic_range_penalty,
+                        "reason": f"Dynamic Range muito comprimido ({track.dynamic_range_db:.1f} dB).",
+                    }
+                )
             elif track.dynamic_range_db >= 7.0:
                 positives.append(f"Dinâmica saudável ({track.dynamic_range_db:.1f} dB).")
 
         if track.integrated_lufs is not None and track.integrated_lufs > -6.5:
             score -= w.extreme_loudness_penalty
-            penalties.append({"criterion": "loudness", "points": -w.extreme_loudness_penalty, "reason": f"Loudness extremo ({track.integrated_lufs:.1f} LUFS) reduz margem dinâmica."})
+            penalties.append(
+                {
+                    "criterion": "loudness",
+                    "points": -w.extreme_loudness_penalty,
+                    "reason": f"Loudness extremo ({track.integrated_lufs:.1f} LUFS) reduz margem dinâmica.",
+                }
+            )
 
         upscale_status = spectral.upscale_status if spectral else track.upscale_status
         if upscale_status == "LIKELY_UPSCALE":
             score -= w.fake_upscale_penalty
-            penalties.append({"criterion": "fake_upscale", "points": -w.fake_upscale_penalty, "reason": "Indício forte de transcodificação lossy empacotada em container lossless."})
+            penalties.append(
+                {
+                    "criterion": "fake_upscale",
+                    "points": -w.fake_upscale_penalty,
+                    "reason": "Indício forte de transcodificação lossy empacotada em container lossless.",
+                }
+            )
         elif upscale_status == "SUSPECTED_UPSCALE":
             score -= w.suspected_upscale_penalty
-            penalties.append({"criterion": "fake_upscale", "points": -w.suspected_upscale_penalty, "reason": "Corte espectral suspeito de possível upscale."})
+            penalties.append(
+                {
+                    "criterion": "fake_upscale",
+                    "points": -w.suspected_upscale_penalty,
+                    "reason": "Corte espectral suspeito de possível upscale.",
+                }
+            )
 
         is_lossless = self._is_lossless_codec(track.codec)
         if is_lossless is False and track.bitrate_kbps:
             if track.bitrate_kbps < 160:
                 score -= w.low_bitrate_penalty
-                penalties.append({"criterion": "bitrate", "points": -w.low_bitrate_penalty, "reason": f"Bitrate lossy baixo ({track.bitrate_kbps} kbps)."})
+                penalties.append(
+                    {
+                        "criterion": "bitrate",
+                        "points": -w.low_bitrate_penalty,
+                        "reason": f"Bitrate lossy baixo ({track.bitrate_kbps} kbps).",
+                    }
+                )
             elif track.bitrate_kbps < 256:
                 score -= w.medium_lossy_bitrate_penalty
-                penalties.append({"criterion": "bitrate", "points": -w.medium_lossy_bitrate_penalty, "reason": f"Bitrate lossy intermediário ({track.bitrate_kbps} kbps)."})
+                penalties.append(
+                    {
+                        "criterion": "bitrate",
+                        "points": -w.medium_lossy_bitrate_penalty,
+                        "reason": f"Bitrate lossy intermediário ({track.bitrate_kbps} kbps).",
+                    }
+                )
             elif track.bitrate_kbps >= 320:
                 positives.append(f"Bitrate lossy elevado ({track.bitrate_kbps} kbps).")
 
@@ -356,10 +470,16 @@ class AudioQualityIntelligenceEngine:
             "car_audio_score": final_score,
             "car_audio_status": status,
             "car_audio_ready": car_ready,
+            "measurement_state": "ANALYSIS_FAILED"
+            if track.is_corrupted
+            else ("ESTIMATED" if has_technical_measurements else "UNAVAILABLE"),
             "penalties": penalties,
             "positives": positives,
             "weights_used": asdict(w),
-            "note": "Score técnico de reprodução automotiva; não penaliza baixa energia de subgrave nem mede preferência musical.",
+            "note": (
+                "Score técnico de reprodução automotiva; não penaliza baixa energia de subgrave "
+                "nem mede preferência musical."
+            ),
         }
 
     def record_provenance(
@@ -367,18 +487,16 @@ class AudioQualityIntelligenceEngine:
         session: Session,
         track: UnifiedTrack,
         acquisition_source: str = "local_scan",
-        provider: Optional[str] = None,
-        source_url: Optional[str] = None,
-        requested_profile: Optional[str] = None,
-        origin_classification: Optional[str] = None,
-        evidence: Optional[list[str]] = None,
+        provider: str | None = None,
+        source_url: str | None = None,
+        requested_profile: str | None = None,
+        origin_classification: str | None = None,
+        evidence: list[str] | None = None,
     ) -> AudioProvenance:
         """Create or update structured AudioProvenance while preserving prior lossy origin."""
-        existing = session.exec(
-            select(AudioProvenance).where(AudioProvenance.track_id == track.id)
-        ).first()
+        existing = session.exec(select(AudioProvenance).where(AudioProvenance.track_id == track.id)).first()
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if existing:
             # Never erase known LOSSY_SOURCE origin when converting to a lossless container
             if existing.origin_classification == "LOSSY_SOURCE":
@@ -388,7 +506,9 @@ class AudioQualityIntelligenceEngine:
             else:
                 final_origin = existing.origin_classification
 
-            existing.current_container = Path(track.local_path).suffix.lstrip(".").lower() if track.local_path else existing.current_container
+            existing.current_container = (
+                Path(track.local_path).suffix.lstrip(".").lower() if track.local_path else existing.current_container
+            )
             existing.current_codec = track.codec or existing.current_codec
             if requested_profile:
                 existing.requested_profile = requested_profile
@@ -437,17 +557,17 @@ class AudioQualityIntelligenceEngine:
         session: Session,
         track_id: int,
         operation: str,
-        provenance_id: Optional[int] = None,
-        from_codec: Optional[str] = None,
-        to_codec: Optional[str] = None,
-        from_bitrate_kbps: Optional[int] = None,
-        to_bitrate_kbps: Optional[int] = None,
-        profile: Optional[str] = None,
-        source_path: Optional[str] = None,
-        dest_path: Optional[str] = None,
-        backup_path: Optional[str] = None,
+        provenance_id: int | None = None,
+        from_codec: str | None = None,
+        to_codec: str | None = None,
+        from_bitrate_kbps: int | None = None,
+        to_bitrate_kbps: int | None = None,
+        profile: str | None = None,
+        source_path: str | None = None,
+        dest_path: str | None = None,
+        backup_path: str | None = None,
         was_lossy_to_lossless: bool = False,
-        warnings: Optional[list[str]] = None,
+        warnings: list[str] | None = None,
         engine_name: str = "AudioQualityIntelligenceEngine",
     ) -> AudioProcessingHistory:
         """Append immutable processing history record."""
@@ -467,7 +587,7 @@ class AudioQualityIntelligenceEngine:
             warnings_json=json.dumps(warnings or [], ensure_ascii=False),
             engine_name=engine_name,
             engine_version=self.ENGINE_VERSION,
-            created_at=datetime.now(timezone.utc),
+            created_at=datetime.now(UTC),
         )
         session.add(item)
         session.commit()
@@ -491,12 +611,10 @@ class AudioQualityIntelligenceEngine:
             track.is_corrupted = True
             track.quality_warning = "Arquivo local ausente no disco."
 
-        prior_prov = session.exec(
-            select(AudioProvenance).where(AudioProvenance.track_id == track.id)
-        ).first()
+        prior_prov = session.exec(select(AudioProvenance).where(AudioProvenance.track_id == track.id)).first()
         prior_origin = prior_prov.origin_classification if prior_prov else None
 
-        spectral: Optional[SpectralQualityResult] = None
+        spectral: SpectralQualityResult | None = None
         if track.local_path and Path(track.local_path).exists() and not track.is_corrupted:
             spectral = await asyncio.to_thread(
                 self._analyze_spectrum_sync,
@@ -532,16 +650,26 @@ class AudioQualityIntelligenceEngine:
         track.car_audio_status = car_eval["car_audio_status"]
         track.car_audio_ready = car_eval["car_audio_ready"]
 
+        analysis_failed = bool(track.is_corrupted)
+        metric_provenance = self._build_metric_provenance(
+            track=track,
+            spectral=spectral,
+            origin_cls=origin_cls,
+            car_eval=car_eval,
+            analysis_failed=analysis_failed,
+        )
+
         intel_payload = {
             "origin_classification": origin_cls,
             "spectral": asdict(spectral) if spectral else None,
             "car_audio": car_eval,
+            "metric_provenance": metric_provenance,
             "engine": self.ENGINE_NAME,
             "version": self.ENGINE_VERSION,
         }
         track.quality_intelligence_json = json.dumps(intel_payload, ensure_ascii=False)
-        track.quality_analyzed_at = datetime.now(timezone.utc)
-        track.updated_at = datetime.now(timezone.utc)
+        track.quality_analyzed_at = datetime.now(UTC)
+        track.updated_at = datetime.now(UTC)
 
         session.add(track)
         session.commit()
@@ -550,7 +678,9 @@ class AudioQualityIntelligenceEngine:
         prov = self.record_provenance(
             session=session,
             track=track,
-            acquisition_source=prior_prov.acquisition_source if prior_prov else ("local_scan" if track.local_path else "online_import"),
+            acquisition_source=prior_prov.acquisition_source
+            if prior_prov
+            else ("local_scan" if track.local_path else "online_import"),
             origin_classification=origin_cls,
             evidence=spectral.evidence if spectral else ["Sem arquivo local para análise espectral."],
         )
@@ -572,9 +702,7 @@ class AudioQualityIntelligenceEngine:
 
     def build_quality_report(self, track: UnifiedTrack, session: Session) -> dict[str, Any]:
         """Return structured Quality Intelligence + Provenance + History payload for API/UI."""
-        prov = session.exec(
-            select(AudioProvenance).where(AudioProvenance.track_id == track.id)
-        ).first()
+        prov = session.exec(select(AudioProvenance).where(AudioProvenance.track_id == track.id)).first()
         history = session.exec(
             select(AudioProcessingHistory)
             .where(AudioProcessingHistory.track_id == track.id)
@@ -634,6 +762,14 @@ class AudioQualityIntelligenceEngine:
                 "car_audio_score": track.car_audio_score,
                 "car_audio_status": track.car_audio_status,
                 "car_audio_ready": track.car_audio_ready,
+                "metric_provenance": intel.get("metric_provenance")
+                or self._build_metric_provenance(
+                    track=track,
+                    spectral=None,
+                    origin_cls=track.source_classification or "UNKNOWN_SOURCE",
+                    car_eval={"car_audio_score": track.car_audio_score},
+                    analysis_failed=bool(track.is_corrupted),
+                ),
                 "details": intel,
                 "quality_analyzed_at": track.quality_analyzed_at,
             },
@@ -641,11 +777,50 @@ class AudioQualityIntelligenceEngine:
             "processing_history": [h.model_dump() for h in history],
         }
 
+    def _build_metric_provenance(
+        self,
+        track: UnifiedTrack,
+        spectral: SpectralQualityResult | None,
+        origin_cls: str,
+        car_eval: dict[str, Any],
+        analysis_failed: bool = False,
+    ) -> dict[str, str]:
+        """Distinguish MEASURED, INFERRED, ESTIMATED, UNAVAILABLE, and ANALYSIS_FAILED states."""
+        has_local = bool(track.local_path and Path(track.local_path).exists())
+        failed_state = "ANALYSIS_FAILED" if analysis_failed else "UNAVAILABLE"
+
+        def _tech_state(value: Any) -> str:
+            if value is not None and track.analyzed_at is not None and not analysis_failed:
+                return "MEASURED"
+            if analysis_failed:
+                return "ANALYSIS_FAILED"
+            return "ESTIMATED" if value is not None else "UNAVAILABLE"
+
+        cutoff_val = spectral.spectral_cutoff_hz if spectral else track.spectral_cutoff_hz
+        upscale_val = spectral.upscale_status if spectral else track.upscale_status
+
+        return {
+            "container_metadata": (
+                "MEASURED"
+                if has_local and track.analyzed_at is not None and not analysis_failed
+                else ("ESTIMATED" if track.codec or track.bitrate_kbps else failed_state)
+            ),
+            "integrated_lufs": _tech_state(track.integrated_lufs),
+            "true_peak_dbfs": _tech_state(track.true_peak_dbfs),
+            "dynamic_range_db": _tech_state(track.dynamic_range_db),
+            "clipping_count": _tech_state(track.clipping_count),
+            "spectral_cutoff_hz": ("MEASURED" if cutoff_val is not None and not analysis_failed else failed_state),
+            "bass_profile": ("MEASURED" if track.sub_bass_energy is not None and not analysis_failed else failed_state),
+            "upscale_status": ("INFERRED" if upscale_val and upscale_val != "UNKNOWN" else failed_state),
+            "source_classification": ("INFERRED" if origin_cls and origin_cls != "UNKNOWN_SOURCE" else "UNAVAILABLE"),
+            "car_audio_score": ("ESTIMATED" if car_eval.get("car_audio_score") is not None else failed_state),
+        }
+
     async def analyze_library_quality(
         self,
         session_factory: Callable[[], Session],
         force: bool = False,
-        progress_callback: Optional[Callable[[int, int, str], Any]] = None,
+        progress_callback: Callable[[int, int, str], Any] | None = None,
     ) -> dict[str, int]:
         """Batch-analyze all library tracks for Quality Intelligence without blocking the event loop."""
         stats = {"total": 0, "analyzed": 0, "skipped": 0, "failed": 0}
@@ -691,7 +866,13 @@ class AudioQualityIntelligenceEngine:
         car_scores: list[float] = []
 
         codec_dist: dict[str, int] = {}
-        bitrate_dist = {"<128k": 0, "128k-255k": 0, "256k-320k": 0, "Lossless": 0, "Desconhecido": 0}
+        bitrate_dist = {
+            "<128k": 0,
+            "128k-255k": 0,
+            "256k-320k": 0,
+            "Lossless": 0,
+            "Desconhecido": 0,
+        }
         sr_dist: dict[str, int] = {}
         car_status_dist: dict[str, int] = {}
 
@@ -727,7 +908,11 @@ class AudioQualityIntelligenceEngine:
             if (
                 t.is_preview
                 or (t.is_fake_upscale)
-                or (t.bitrate_kbps is not None and 0 < t.bitrate_kbps < 256 and self._is_lossless_codec(t.codec) is False)
+                or (
+                    t.bitrate_kbps is not None
+                    and 0 < t.bitrate_kbps < 256
+                    and self._is_lossless_codec(t.codec) is False
+                )
             ):
                 upgrades_available += 1
 

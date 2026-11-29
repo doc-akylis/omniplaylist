@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx
-from sqlmodel import Session, select
+from sqlmodel import Session
 
 from app.core.matcher import TrackMatcher
 from app.core.models import MusicSearchSession
@@ -25,7 +25,7 @@ from app.sources.registry import MusicSourceRegistry
 class AsyncRateLimiter:
     """Async minimum-interval rate limiter keyed per provider."""
 
-    def __init__(self, min_intervals_sec: Optional[dict[str, float]] = None):
+    def __init__(self, min_intervals_sec: dict[str, float] | None = None):
         self._intervals = min_intervals_sec or {
             "musicbrainz": 1.05,
             "discogs": 1.0,
@@ -64,10 +64,10 @@ class MusicSearchEngine:
 
     def __init__(
         self,
-        registry: Optional[MusicSourceRegistry] = None,
-        matcher: Optional[TrackMatcher] = None,
-        comparator: Optional[SourceQualityComparator] = None,
-        rate_limiter: Optional[AsyncRateLimiter] = None,
+        registry: MusicSourceRegistry | None = None,
+        matcher: TrackMatcher | None = None,
+        comparator: SourceQualityComparator | None = None,
+        rate_limiter: AsyncRateLimiter | None = None,
         cache_ttl_sec: int = 300,
         per_provider_timeout_sec: float = 8.0,
         max_retries: int = 1,
@@ -85,10 +85,10 @@ class MusicSearchEngine:
         self,
         query: str,
         search_type: str,
-        artist: Optional[str],
-        title: Optional[str],
-        album: Optional[str],
-        isrc: Optional[str],
+        artist: str | None,
+        title: str | None,
+        album: str | None,
+        isrc: str | None,
     ) -> str:
         st = (search_type or "track").lower()
         if st == "isrc" and isrc:
@@ -113,10 +113,10 @@ class MusicSearchEngine:
         query: str,
         search_type: str,
         limit: int,
-        artist: Optional[str],
-        title: Optional[str],
-        album: Optional[str],
-        isrc: Optional[str],
+        artist: str | None,
+        title: str | None,
+        album: str | None,
+        isrc: str | None,
     ) -> tuple[list[NormalizedTrackResult], dict[str, Any]]:
         pid = adapter.provider_id
         caps = adapter.capabilities()
@@ -133,7 +133,7 @@ class MusicSearchEngine:
                 "error": f"Credenciais pendentes: {', '.join(caps.missing_credentials)}",
             }
 
-        last_err: Optional[str] = None
+        last_err: str | None = None
         for attempt in range(self.max_retries + 1):
             try:
                 await self.rate_limiter.wait(pid)
@@ -155,7 +155,7 @@ class MusicSearchEngine:
                     "latency_ms": elapsed_ms,
                     "error": None,
                 }
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 last_err = f"Timeout após {self.per_provider_timeout_sec:.1f}s"
                 status_label = "timeout"
             except (httpx.TimeoutException, httpx.TransportError) as exc:
@@ -191,7 +191,7 @@ class MusicSearchEngine:
         self,
         effective_query: str,
         search_type: str,
-        provider_ids: Optional[list[str]],
+        provider_ids: list[str] | None,
         only_downloadable: bool,
     ) -> str:
         pids = ",".join(sorted(provider_ids)) if provider_ids else "ALL"
@@ -200,13 +200,13 @@ class MusicSearchEngine:
     async def search(
         self,
         query: str = "",
-        session: Optional[Session] = None,
+        session: Session | None = None,
         search_type: str = "track",
-        artist: Optional[str] = None,
-        title: Optional[str] = None,
-        album: Optional[str] = None,
-        isrc: Optional[str] = None,
-        provider_ids: Optional[list[str]] = None,
+        artist: str | None = None,
+        title: str | None = None,
+        album: str | None = None,
+        isrc: str | None = None,
+        provider_ids: list[str] | None = None,
         limit_per_provider: int = 10,
         only_downloadable: bool = False,
         use_cache: bool = True,
@@ -291,13 +291,9 @@ class MusicSearchEngine:
             self._mem_cache[ckey] = (time.monotonic() + self.cache_ttl_sec, payload)
 
         if session is not None:
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             responded = [s["provider_id"] for s in provider_statuses if s["status"] == "ok"]
-            failed = {
-                s["provider_id"]: (s["error"] or s["status"])
-                for s in provider_statuses
-                if s["status"] != "ok"
-            }
+            failed = {s["provider_id"]: (s["error"] or s["status"]) for s in provider_statuses if s["status"] != "ok"}
             rec = MusicSearchSession(
                 query=eff_query,
                 search_type=st,
@@ -318,7 +314,7 @@ class MusicSearchEngine:
     async def batch_search(
         self,
         queries: list[str],
-        session: Optional[Session] = None,
+        session: Session | None = None,
         concurrency: int = 3,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:

@@ -1,8 +1,8 @@
 import asyncio
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-import shutil
-from typing import Any, Optional
+from typing import Any
 
 from app.engines.technical_analysis import _resolve_ffmpeg_binary
 
@@ -78,16 +78,16 @@ class ConversionResult:
     """Result of an asynchronous FFmpeg profile conversion."""
 
     success: bool
-    output_path: Optional[Path] = None
+    output_path: Path | None = None
     warnings: list[str] = field(default_factory=list)
     was_lossy_to_lossless: bool = False
-    error: Optional[str] = None
+    error: str | None = None
 
 
 class ConversionEngine:
     """Non-blocking FFmpeg audio converter reusing _resolve_ffmpeg_binary from technical_analysis."""
 
-    def __init__(self, ffmpeg_path: Optional[str] = None):
+    def __init__(self, ffmpeg_path: str | None = None):
         self.ffmpeg_path = ffmpeg_path or _resolve_ffmpeg_binary("ffmpeg")
 
     @staticmethod
@@ -100,11 +100,11 @@ class ConversionEngine:
         src_path: Path,
         dest_dir: Path,
         profile_id: str = "ORIGINAL",
-        output_stem: Optional[str] = None,
-        target_sample_rate_hz: Optional[int] = None,
-        source_bitrate_kbps: Optional[int] = None,
+        output_stem: str | None = None,
+        target_sample_rate_hz: int | None = None,
+        source_bitrate_kbps: int | None = None,
         timeout_sec: float = 300.0,
-        cancel_event: Optional[asyncio.Event] = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> ConversionResult:
         """Convert audio safely into dest_dir using FFmpeg with timeout and cancellation support."""
         if not src_path.exists():
@@ -130,16 +130,16 @@ class ConversionEngine:
 
         if was_lossy_to_lossless:
             warnings.append(
-                f"Aviso Lossy→Lossless: converter {src_ext.upper()} em {target_fmt.upper()} não recupera áudio perdido nem cria qualidade lossless real."
+                f"Aviso Lossy→Lossless: converter {src_ext.upper()} em {target_fmt.upper()} "
+                "não recupera áudio perdido nem cria qualidade lossless real."
             )
         if profile["lossy"] is True:
             if not src_is_lossy:
-                warnings.append(
-                    f"Conversão com perdas: áudio de origem será comprimido para {profile['name']}."
-                )
+                warnings.append(f"Conversão com perdas: áudio de origem será comprimido para {profile['name']}.")
             elif source_bitrate_kbps and profile["id"] == "MP3_320" and source_bitrate_kbps < 256:
                 warnings.append(
-                    f"Origem possui {source_bitrate_kbps} kbps; converter para 320 kbps não restaura qualidade original."
+                    f"Origem possui {source_bitrate_kbps} kbps; "
+                    "converter para 320 kbps não restaura qualidade original."
                 )
 
         cmd = [self.ffmpeg_path, "-y", "-i", str(src_path), "-vn", "-codec:a", target_codec]
@@ -154,7 +154,7 @@ class ConversionEngine:
 
         cmd.append(str(dest_path))
 
-        proc: Optional[asyncio.subprocess.Process] = None
+        proc: asyncio.subprocess.Process | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -201,7 +201,7 @@ class ConversionEngine:
                 dest_path.unlink(missing_ok=True)
             return ConversionResult(success=False, error=f"FFmpeg falhou: {err_txt}", warnings=warnings)
 
-        except asyncio.TimeoutError:
+        except TimeoutError:
             if proc and proc.returncode is None:
                 proc.kill()
                 await proc.wait()
