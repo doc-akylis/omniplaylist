@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import os
 import re
 import socket
 from pathlib import Path, PurePosixPath
@@ -442,13 +443,24 @@ def validate_authorized_audio_path(
     if has_traversal_segment(raw_path):
         raise SecurityValidationError("Path traversal ('..') bloqueado.")
 
+    lexical_path = Path(os.path.abspath(raw_p))
+    lexical_bases = [Path(os.path.abspath(b)) for b in allowed_dirs]
     resolved_bases = [Path(b).resolve() for b in allowed_dirs]
-    non_strict_resolved = raw_p.resolve(strict=False)
-    if not any(non_strict_resolved.is_relative_to(base_res) for base_res in resolved_bases):
+    matched_lexical_base = next(
+        (base for base in (*lexical_bases, *resolved_bases) if lexical_path.is_relative_to(base)),
+        None,
+    )
+    if matched_lexical_base is None:
         raise SecurityValidationError("Acesso negado: caminho fora dos diretórios autorizados de mídia.")
 
-    if raw_p.is_symlink():
+    if raw_p.is_symlink() or lexical_path.is_symlink():
         raise SecurityValidationError("Symlinks não são permitidos para streaming/análise de mídia.")
+
+    cur_lex = matched_lexical_base
+    for part in lexical_path.relative_to(matched_lexical_base).parts:
+        cur_lex = cur_lex / part
+        if cur_lex.is_symlink():
+            raise SecurityValidationError("Symlink detectado na hierarquia do arquivo de mídia.")
 
     if not raw_p.exists():
         raise FileNotFoundError(f"Arquivo de áudio não encontrado: {raw_path}")

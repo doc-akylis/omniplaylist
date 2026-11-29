@@ -81,8 +81,16 @@ async def test_local_source_path_validation_strict_matrix(tmp_path: Path, monkey
         assert st_s is None and err_s is not None and "symlink" in err_s.lower()
     else:
         symlink_path.write_bytes(valid_wav.read_bytes())
+        orig_resolve = Path.resolve
         with monkeypatch.context() as mp:
             mp.setattr(Path, "is_symlink", lambda self: self.name == "symlink_track.wav")
+            mp.setattr(
+                Path,
+                "resolve",
+                lambda self, strict=False: (
+                    outside_wav if self.name == "symlink_track.wav" else orig_resolve(self, strict=strict)
+                ),
+            )
             job_sym = DownloadJob(id=4, provider="local_conversion", source_path=str(symlink_path))
             st_s, err_s = await provider.acquire(job_sym, staging_dir, lambda *_: None, cancel_ev, pause_ev)
             assert st_s is None and err_s is not None and "symlink" in err_s.lower()
