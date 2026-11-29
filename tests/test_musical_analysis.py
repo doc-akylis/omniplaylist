@@ -13,7 +13,7 @@ from app.engines.musical_analysis import MusicalAnalysisEngine
 _test_engine = None
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(scope="module", autouse=True)
 def setup_database(tmp_path_factory):
     """Create an isolated temporary SQLite database for musical analysis tests."""
     global _test_engine
@@ -24,35 +24,37 @@ def setup_database(tmp_path_factory):
     )
 
     mp = pytest.MonkeyPatch()
-    mp.setattr(db_module, "engine", _test_engine)
+    try:
+        mp.setattr(db_module, "engine", _test_engine)
 
-    def _test_get_session():
-        with Session(_test_engine) as session:
-            yield session
+        def _test_get_session():
+            with Session(_test_engine) as session:
+                yield session
 
-    mp.setattr(db_module, "get_session", _test_get_session)
-    db_module.init_db()
+        mp.setattr(db_module, "get_session", _test_get_session)
+        db_module.init_db()
 
-    with _test_engine.connect() as conn:
-        cursor = conn.exec_driver_sql("PRAGMA table_info(unifiedtrack)")
-        cols = {row[1] for row in cursor.fetchall()}
-        required = {
-            "bpm",
-            "key",
-            "energy",
-            "camelot_code",
-            "bpm_stability",
-            "danceability",
-            "beatgrid_json",
-            "sections_json",
-            "musical_analysis_confidence",
-            "musical_analyzed_at",
-        }
-        assert required.issubset(cols), f"Missing columns: {required - cols}"
+        with _test_engine.connect() as conn:
+            cursor = conn.exec_driver_sql("PRAGMA table_info(unifiedtrack)")
+            cols = {row[1] for row in cursor.fetchall()}
+            required = {
+                "bpm",
+                "key",
+                "energy",
+                "camelot_code",
+                "bpm_stability",
+                "danceability",
+                "beatgrid_json",
+                "sections_json",
+                "musical_analysis_confidence",
+                "musical_analyzed_at",
+            }
+            assert required.issubset(cols), f"Missing columns: {required - cols}"
 
-    yield _test_engine
-    mp.undo()
-    _test_engine.dispose()
+        yield _test_engine
+    finally:
+        mp.undo()
+        _test_engine.dispose()
 
 
 @pytest.fixture(autouse=True)

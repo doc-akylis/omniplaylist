@@ -11,7 +11,7 @@ from app.engines.technical_analysis import TechnicalAnalysisEngine, _resolve_ffm
 _test_engine = None
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(scope="module", autouse=True)
 def setup_database(tmp_path_factory):
     """Create an isolated temporary SQLite database and monkeypatch app.core.database."""
     global _test_engine
@@ -22,36 +22,38 @@ def setup_database(tmp_path_factory):
     )
 
     mp = pytest.MonkeyPatch()
-    mp.setattr(db_module, "engine", _test_engine)
+    try:
+        mp.setattr(db_module, "engine", _test_engine)
 
-    def _test_get_session():
-        with Session(_test_engine) as session:
-            yield session
+        def _test_get_session():
+            with Session(_test_engine) as session:
+                yield session
 
-    mp.setattr(db_module, "get_session", _test_get_session)
+        mp.setattr(db_module, "get_session", _test_get_session)
 
-    db_module.init_db()
-    with _test_engine.connect() as conn:
-        cursor = conn.exec_driver_sql("PRAGMA table_info(unifiedtrack)")
-        cols = {row[1] for row in cursor.fetchall()}
-        required = {
-            "true_peak_dbfs",
-            "dynamic_range_db",
-            "crest_factor_db",
-            "silence_start_ms",
-            "silence_end_ms",
-            "loudness_range_lu",
-            "momentary_lufs",
-            "short_term_lufs",
-            "clipping_count",
-            "analysis_version",
-            "analyzed_at",
-        }
-        assert required.issubset(cols), f"Missing columns: {required - cols}"
+        db_module.init_db()
+        with _test_engine.connect() as conn:
+            cursor = conn.exec_driver_sql("PRAGMA table_info(unifiedtrack)")
+            cols = {row[1] for row in cursor.fetchall()}
+            required = {
+                "true_peak_dbfs",
+                "dynamic_range_db",
+                "crest_factor_db",
+                "silence_start_ms",
+                "silence_end_ms",
+                "loudness_range_lu",
+                "momentary_lufs",
+                "short_term_lufs",
+                "clipping_count",
+                "analysis_version",
+                "analyzed_at",
+            }
+            assert required.issubset(cols), f"Missing columns: {required - cols}"
 
-    yield _test_engine
-    mp.undo()
-    _test_engine.dispose()
+        yield _test_engine
+    finally:
+        mp.undo()
+        _test_engine.dispose()
 
 
 @pytest.fixture(autouse=True)

@@ -13,7 +13,7 @@ from main import fastapi_app
 _test_engine = None
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(scope="module", autouse=True)
 def setup_isolated_db(tmp_path_factory):
     """Use an isolated temporary SQLite DB for DJ Mode API tests."""
     global _test_engine
@@ -23,21 +23,23 @@ def setup_isolated_db(tmp_path_factory):
         connect_args={"check_same_thread": False},
     )
 
+    orig_get_session = db_module.get_session
     mp = pytest.MonkeyPatch()
-    mp.setattr(db_module, "engine", _test_engine)
+    try:
+        mp.setattr(db_module, "engine", _test_engine)
 
-    def _test_get_session():
-        with Session(_test_engine) as session:
-            yield session
+        def _test_get_session():
+            with Session(_test_engine) as session:
+                yield session
 
-    mp.setattr(db_module, "get_session", _test_get_session)
-    fastapi_app.dependency_overrides[db_module.get_session] = _test_get_session
-    db_module.init_db()
-
-    yield _test_engine
-    fastapi_app.dependency_overrides.clear()
-    mp.undo()
-    _test_engine.dispose()
+        mp.setattr(db_module, "get_session", _test_get_session)
+        fastapi_app.dependency_overrides[orig_get_session] = _test_get_session
+        db_module.init_db()
+        yield _test_engine
+    finally:
+        fastapi_app.dependency_overrides.clear()
+        mp.undo()
+        _test_engine.dispose()
 
 
 @pytest.fixture(autouse=True)
