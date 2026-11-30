@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlmodel import Session, select
 
@@ -137,19 +137,45 @@ def resolve_track_playback(
     return res
 
 
-@router.post("/tracks/{track_id}/played")
+@router.post("/tracks/{track_id}/played", dependencies=[Depends(require_admin)])
 def record_track_played(
     track_id: int,
     payload: PlaybackEventRequest,
-    auth_actor: str = Depends(require_admin),
+    request: Request,
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Record a validated real playback event into UserHistory without duplicate inflation."""
+    actor = _resolve_actor(request)
     svc = get_playback_service()
+    engine = get_playback_engine()
+    managed = None
+    clean_sid = (payload.session_id or "").strip() or None
+    if clean_sid is not None:
+        try:
+            managed = engine.session_manager.get_session(clean_sid, actor=actor)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if managed is not None:
+            if managed.track_id != track_id:
+                raise HTTPException(status_code=409, detail="Sessão de reprodução pertence a outra faixa.")
+            if not managed.active:
+                engine.metrics.inc("stale_events_ignored")
+                return {
+                    "recorded": False,
+                    "qualified": False,
+                    "deduplicated": False,
+                    "stale": True,
+                    "track_id": track_id,
+                    "reason": "Evento atrasado ignorado para sessão já encerrada.",
+                }
     try:
-        return svc.record_playback_event(session, track_id, payload, actor=auth_actor)
+        res = svc.record_playback_event(session, track_id, payload, actor=actor)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if managed is not None and res.get("recorded"):
+        engine.session_manager.mark_history_recorded(managed.session_id)
+        engine.metrics.inc("history_events_recorded")
+    return res
 
 
 @router.post("/queue/optimize", dependencies=[Depends(require_read_access)])
@@ -172,8 +198,18 @@ def get_playback_state(request: Request) -> dict[str, Any]:
     return get_playback_engine().get_state_snapshot(actor)
 
 
+@router.get("/diagnostics", dependencies=[Depends(require_read_access)])
+def get_playback_diagnostics(request: Request) -> dict[str, Any]:
+    """Return secret-free PlaybackEngine metrics, provider circuit-breaker stats, and actor-isolated events."""
+    actor = _resolve_actor(request)
+    return get_playback_engine().get_diagnostics_snapshot(actor)
+
+
 @router.get("/sessions/{session_id}", dependencies=[Depends(require_read_access)])
-def get_playback_session(session_id: str, request: Request) -> dict[str, Any]:
+def get_playback_session(
+    request: Request,
+    session_id: str = Path(..., min_length=1, max_length=64),
+) -> dict[str, Any]:
     """Return isolated playback session metadata and diagnostic errors for the owning actor."""
     actor = _resolve_actor(request)
     try:
@@ -211,9 +247,9 @@ async def start_playback(
 
 @router.post("/sessions/{session_id}/transition", dependencies=[Depends(require_admin)])
 async def transition_playback_session(
-    session_id: str,
     payload: SessionTransitionRequest,
     request: Request,
+    session_id: str = Path(..., min_length=1, max_length=64),
     db_session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Execute a validated state transition, progress report, or failure recovery on an active session."""
@@ -290,16 +326,19 @@ async def modify_playback_queue_items(
     """Add, prioritize, play next, play now, or copy a library playlist into the playback queue."""
     actor = _resolve_actor(request)
     engine = get_playback_engine()
-    queue = engine.get_queue(actor)
 
     if payload.action == "load_playlist":
         if payload.playlist_id is None:
             raise HTTPException(status_code=400, detail="playlist_id é obrigatório para action='load_playlist'.")
         try:
-            snap = queue.load_from_playlist(db_session, payload.playlist_id, replace=payload.replace)
+            snap = engine.queue_load_playlist(
+                db_session,
+                actor=actor,
+                playlist_id=payload.playlist_id,
+                replace=payload.replace,
+            )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        engine._emit_queue_updated(actor, snap, action="load_playlist")
         return snap.model_dump(mode="json")
 
     if not payload.track_ids:
@@ -311,39 +350,40 @@ async def modify_playback_queue_items(
         raise HTTPException(status_code=404, detail=f"Faixa(s) não encontrada(s): {missing}")
 
     if payload.action == "add":
-        snap = queue.add(payload.track_ids, duplicate_policy=payload.duplicate_policy)
-        engine._emit_queue_updated(actor, snap, action="add")
+        snap = engine.queue_add(actor=actor, track_ids=payload.track_ids, duplicate_policy=payload.duplicate_policy)
         return snap.model_dump(mode="json")
     if payload.action == "play_next":
-        snap = queue.play_next(payload.track_ids[0], duplicate_policy=payload.duplicate_policy)
-        engine._emit_queue_updated(actor, snap, action="play_next")
+        snap = engine.queue_play_next(
+            actor=actor,
+            track_id=payload.track_ids[0],
+            duplicate_policy=payload.duplicate_policy,
+        )
         return snap.model_dump(mode="json")
     if payload.action == "insert_priority":
-        snap = queue.insert_priority(payload.track_ids[0], duplicate_policy=payload.duplicate_policy)
-        engine._emit_queue_updated(actor, snap, action="insert_priority")
+        snap = engine.queue_insert_priority(
+            actor=actor,
+            track_id=payload.track_ids[0],
+            duplicate_policy=payload.duplicate_policy,
+        )
         return snap.model_dump(mode="json")
 
     # action == "play_now"
-    _item, snap = queue.play_now(payload.track_ids[0])
-    engine._emit_queue_updated(actor, snap, action="play_now")
-    play_res = await engine.request_play(
-        db_session,
-        actor=actor,
-        track_id=payload.track_ids[0],
-        request_origin="queue_play_now",
-    )
-    return {"queue": engine.get_queue(actor).snapshot().model_dump(mode="json"), "playback": play_res}
+    try:
+        return await engine.queue_play_now(db_session, actor=actor, track_id=payload.track_ids[0])
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.delete("/queue/items/{item_id}", dependencies=[Depends(require_admin)])
-def remove_playback_queue_item(item_id: str, request: Request) -> dict[str, Any]:
+def remove_playback_queue_item(
+    request: Request,
+    item_id: str = Path(..., min_length=1, max_length=64),
+) -> dict[str, Any]:
     """Remove an item by item_id from the actor's playback queue."""
     actor = _resolve_actor(request)
-    engine = get_playback_engine()
-    removed, snap = engine.get_queue(actor).remove(item_id=item_id)
+    removed, snap = get_playback_engine().queue_remove_item(actor=actor, item_id=item_id)
     if not removed:
         raise HTTPException(status_code=404, detail=f"Item '{item_id}' não encontrado na fila.")
-    engine._emit_queue_updated(actor, snap, action="remove")
     return snap.model_dump(mode="json")
 
 
@@ -351,22 +391,15 @@ def remove_playback_queue_item(item_id: str, request: Request) -> dict[str, Any]
 def reorder_playback_queue(payload: QueueReorderRequest, request: Request) -> dict[str, Any]:
     """Reorder items in the playback queue without modifying any persisted playlist."""
     actor = _resolve_actor(request)
-    engine = get_playback_engine()
-    queue = engine.get_queue(actor)
-
-    if payload.ordered_track_ids is not None:
-        snap = queue.apply_ordered_track_ids(payload.ordered_track_ids)
-    elif payload.from_index is not None and payload.to_index is not None:
-        try:
-            snap = queue.reorder(payload.from_index, payload.to_index)
-        except IndexError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-    else:
-        raise HTTPException(
-            status_code=400,
-            detail="Informe 'from_index' e 'to_index' ou 'ordered_track_ids'.",
+    try:
+        snap = get_playback_engine().queue_reorder(
+            actor=actor,
+            from_index=payload.from_index,
+            to_index=payload.to_index,
+            ordered_track_ids=payload.ordered_track_ids,
         )
-    engine._emit_queue_updated(actor, snap, action="reorder")
+    except (IndexError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return snap.model_dump(mode="json")
 
 
@@ -379,7 +412,6 @@ async def control_playback_queue(
     """Control next, previous, shuffle, repeat mode, and clearing on the actor's queue."""
     actor = _resolve_actor(request)
     engine = get_playback_engine()
-    queue = engine.get_queue(actor)
 
     if payload.action == "next":
         return await engine.next_track(db_session, actor=actor, force_advance=payload.force_advance)
@@ -388,16 +420,13 @@ async def control_playback_queue(
     if payload.action == "shuffle":
         if payload.enabled is None:
             raise HTTPException(status_code=400, detail="enabled é obrigatório para action='shuffle'.")
-        snap = queue.set_shuffle(payload.enabled, seed=payload.seed)
-        engine._emit_queue_updated(actor, snap, action="shuffle")
+        snap = engine.queue_set_shuffle(actor=actor, enabled=payload.enabled, seed=payload.seed)
         return snap.model_dump(mode="json")
     if payload.action == "repeat":
         if payload.repeat_mode is None:
             raise HTTPException(status_code=400, detail="repeat_mode é obrigatório para action='repeat'.")
-        snap = queue.set_repeat_mode(payload.repeat_mode)
-        engine._emit_queue_updated(actor, snap, action="repeat")
+        snap = engine.queue_set_repeat_mode(actor=actor, repeat_mode=payload.repeat_mode)
         return snap.model_dump(mode="json")
 
-    snap = queue.clear()
-    engine._emit_queue_updated(actor, snap, action="clear")
+    snap = engine.queue_clear(actor=actor, stop_playback=False)
     return snap.model_dump(mode="json")

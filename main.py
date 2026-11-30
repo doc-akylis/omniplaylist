@@ -14,6 +14,7 @@ from app.api.v22_routes import router as v22_router
 from app.config import get_settings
 from app.core.auth import get_token_manager
 from app.core.database import engine, init_db, validate_schema
+from app.engines.playback import get_playback_engine
 
 settings = get_settings()
 
@@ -37,7 +38,10 @@ async def lifespan(app: FastAPI):
         f"[OmniPlaylist {APP_VERSION}] bind={settings.effective_bind_host()}:{settings.PORT} "
         f"exposure={settings.exposure_mode()} debug={settings.DEBUG}"
     )
-    yield
+    try:
+        yield
+    finally:
+        get_playback_engine().shutdown()
 
 
 # Initialize FastAPI app
