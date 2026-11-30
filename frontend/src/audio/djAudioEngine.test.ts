@@ -235,5 +235,42 @@ describe('DualDeckAudioEngine + Global Player Bus', () => {
     unsub();
     expect(el.totalListenerCount()).toBe(0);
   });
+
+  it('coordinates managed preview playback with global player and reports active audio source', async () => {
+    const createdAudios: MockAudioElement[] = [];
+    vi.stubGlobal(
+      'Audio',
+      class {
+        constructor() {
+          const el = new MockAudioElement();
+          createdAudios.push(el);
+          return el as unknown as HTMLAudioElement;
+        }
+      },
+    );
+
+    const globalEl = djAudioEngine.loadGlobalUrl('/api/audio/stream/30') as unknown as MockAudioElement;
+    await djAudioEngine.playGlobal();
+    expect(djAudioEngine.getActiveAudioSourceInfo().kind).toBe('global');
+
+    const onPlaying = vi.fn();
+    const onStop = vi.fn();
+    const started = await djAudioEngine.playPreview('https://cdn.example/preview.mp3', {
+      onPlaying,
+      onStop,
+    });
+
+    expect(started).toBe(true);
+    expect(onPlaying).toHaveBeenCalledTimes(1);
+    expect(globalEl.paused).toBe(true);
+    expect(djAudioEngine.getPreviewState().isPlaying).toBe(true);
+    expect(djAudioEngine.getActiveAudioSourceInfo().kind).toBe('preview');
+
+    // Resuming global playback automatically stops the preview channel
+    await djAudioEngine.playGlobal();
+    expect(onStop).toHaveBeenCalledTimes(1);
+    expect(djAudioEngine.getPreviewState().isPlaying).toBe(false);
+    expect(djAudioEngine.getActiveAudioSourceInfo().kind).toBe('global');
+  });
 });
 

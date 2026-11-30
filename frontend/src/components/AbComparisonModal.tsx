@@ -1,6 +1,7 @@
 import React from 'react';
-import { GitCompare, X } from 'lucide-react';
+import { GitCompare } from 'lucide-react';
 import type { AbComparisonResponse } from '../types/music';
+import { Dialog } from './ui/Dialog';
 
 interface AbComparisonModalProps {
   data: AbComparisonResponse | null;
@@ -8,9 +9,7 @@ interface AbComparisonModalProps {
 }
 
 export const AbComparisonModal: React.FC<AbComparisonModalProps> = ({ data, onClose }) => {
-  if (!data) return null;
-
-  const fields = [
+  const fields: Array<[string, string]> = [
     ['Codec', 'codec'],
     ['Bitrate (kbps)', 'bitrate_kbps'],
     ['Sample Rate (Hz)', 'sample_rate_hz'],
@@ -26,60 +25,64 @@ export const AbComparisonModal: React.FC<AbComparisonModalProps> = ({ data, onCl
   ];
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-      <div className="studio-panel-elevated w-full max-w-3xl max-h-[85vh] flex flex-col">
-        <div className="p-3 border-b border-[#242C3D] flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <GitCompare className="w-4 h-4 text-cyan-400" />
-            <span className="text-sm font-bold text-white">Comparação Técnica A/B de Versões</span>
-          </div>
-          <button onClick={onClose} className="p-1 rounded hover:bg-[#242C3D] text-slate-400 hover:text-white">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        <div className="p-4 overflow-y-auto space-y-3 text-xs">
-          <div className="bg-cyan-500/10 border border-cyan-500/30 rounded p-2.5 text-cyan-200">
+    <Dialog
+      open={Boolean(data)}
+      onClose={onClose}
+      title="Comparação Técnica A/B de Versões"
+      icon={<GitCompare className="w-4 h-4 text-[#22A8D8]" />}
+      maxWidthClass="max-w-3xl"
+    >
+      {data && (
+        <div className="space-y-3 text-xs">
+          <div className="bg-[#22A8D8]/10 border border-[#22A8D8]/30 rounded px-3 py-2 text-[#8BD9F4]">
             {data.summary}
           </div>
 
-          <table className="w-full border-collapse text-left">
-            <thead>
-              <tr className="border-b border-[#242C3D] text-[10px] font-mono-tech text-slate-400 uppercase">
-                <th className="py-2 px-2">Métrica</th>
-                <th className="py-2 px-2 text-cyan-300">
-                  Versão A: {String(data.version_a.title)}
-                  {data.recommended_track_id === data.version_a.track_id ? ' ★' : ''}
-                </th>
-                <th className="py-2 px-2 text-amber-300">
-                  Versão B: {String(data.version_b.title)}
-                  {data.recommended_track_id === data.version_b.track_id ? ' ★' : ''}
-                </th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#1A202C] font-mono-tech">
-              {fields.map(([label, key]) => (
-                <tr key={key}>
-                  <td className="py-1.5 px-2 text-slate-400 font-sans">{label}</td>
-                  <td className="py-1.5 px-2 text-slate-200">{String(data.version_a[key] ?? '—')}</td>
-                  <td className="py-1.5 px-2 text-slate-200">{String(data.version_b[key] ?? '—')}</td>
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-left">
+              <thead>
+                <tr className="border-b border-[#282E3A] text-[10px] font-mono-tech text-[#9BA6B8] uppercase">
+                  <th className="py-2 px-2">Métrica</th>
+                  <th className="py-2 px-2 text-[#58C4EA]">
+                    Versão A: {String(data.version_a.title)}
+                    {data.recommended_track_id === data.version_a.track_id ? ' ★' : ''}
+                  </th>
+                  <th className="py-2 px-2 text-[#FBBF24]">
+                    Versão B: {String(data.version_b.title)}
+                    {data.recommended_track_id === data.version_b.track_id ? ' ★' : ''}
+                  </th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-[#1D222D] font-mono-tech">
+                {fields.map(([label, key]) => (
+                  <tr key={key}>
+                    <td className="py-1.5 px-2 text-[#9BA6B8] font-sans">{label}</td>
+                    <td className="py-1.5 px-2 text-[#EEF1F6]">
+                      {String(data.version_a[key] ?? '—')}
+                    </td>
+                    <td className="py-1.5 px-2 text-[#EEF1F6]">
+                      {String(data.version_b[key] ?? '—')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
 
           {data.differences.length > 0 && (
-            <div className="bg-[#0B0D12] border border-[#1A202C] rounded p-3 space-y-1">
-              <div className="text-[10px] font-mono-tech text-slate-400 uppercase">Diferenças Detectadas</div>
+            <div className="studio-inset p-3 space-y-1">
+              <div className="text-[10px] font-mono-tech text-[#6E798C] uppercase">
+                Diferenças Detectadas
+              </div>
               {data.differences.map((d, idx) => (
-                <div key={idx} className="text-[11px] text-slate-300">
+                <div key={idx} className="text-[11px] text-[#C5CDD9]">
                   • {d}
                 </div>
               ))}
             </div>
           )}
         </div>
-      </div>
-    </div>
+      )}
+    </Dialog>
   );
 };

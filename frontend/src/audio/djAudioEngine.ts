@@ -27,6 +27,31 @@ export interface GlobalAudioSnapshot {
   error: string | null;
 }
 
+export type ActiveAudioSourceKind =
+  | 'global'
+  | 'deck_a'
+  | 'deck_b'
+  | 'master_mix'
+  | 'preview'
+  | 'none';
+
+export interface ActiveAudioSourceInfo {
+  kind: ActiveAudioSourceKind;
+  label: string;
+  globalPlaying: boolean;
+  deckAPlaying: boolean;
+  deckBPlaying: boolean;
+  previewPlaying: boolean;
+  previewUrl: string | null;
+}
+
+export interface PreviewAudioCallbacks {
+  onPlaying?: () => void;
+  onEnded?: () => void;
+  onStop?: () => void;
+  onError?: (message: string) => void;
+}
+
 interface GlobalChannelGraph {
   audio: HTMLAudioElement;
   source: MediaElementAudioSourceNode | null;
@@ -62,11 +87,20 @@ class DualDeckAudioEngine {
   private masterAnalyserR: AnalyserNode | null = null;
   private masterFreqDb: Float32Array<ArrayBuffer> | null = null;
   private masterFreqBytes: Uint8Array<ArrayBuffer> | null = null;
+  private masterTimeDomain: Float32Array<ArrayBuffer> | null = null;
   private masterBufL: Float32Array<ArrayBuffer> | null = null;
   private masterBufR: Float32Array<ArrayBuffer> | null = null;
   private decks: Record<DeckId, DeckGraph | null> = { A: null, B: null };
   private deckErrors: Record<DeckId, string | null> = { A: null, B: null };
   private globalChannel: GlobalChannelGraph | null = null;
+  private previewChannel: {
+    audio: HTMLAudioElement;
+    source: MediaElementAudioSourceNode | null;
+    gain: GainNode | null;
+    url: string | null;
+    cleanupListeners: (() => void) | null;
+    onStop: (() => void) | null;
+  } | null = null;
   private globalVolume = 0.85;
   private globalMuted = false;
   private globalError: string | null = null;
@@ -105,6 +139,7 @@ class DualDeckAudioEngine {
       const bins = this.masterAnalyser.frequencyBinCount;
       this.masterFreqDb = new Float32Array(new ArrayBuffer(bins * 4));
       this.masterFreqBytes = new Uint8Array(new ArrayBuffer(bins));
+      this.masterTimeDomain = new Float32Array(new ArrayBuffer(this.masterAnalyser.fftSize * 4));
       this.masterBufL = new Float32Array(new ArrayBuffer(this.masterAnalyserL.fftSize * 4));
       this.masterBufR = new Float32Array(new ArrayBuffer(this.masterAnalyserR.fftSize * 4));
 
@@ -237,6 +272,7 @@ class DualDeckAudioEngine {
   }
 
   public async playGlobal(): Promise<void> {
+    this.stopPreview();
     this.pauseAllDecks();
     const channel = this.ensureGlobalChannel();
     if (this.ctx?.state === 'suspended') {
@@ -386,6 +422,192 @@ class DualDeckAudioEngine {
     this.globalChannel = null;
   }
 
+  public stopPreview(): void {
+    if (!this.previewChannel) return;
+    const ch = this.previewChannel;
+    const notifyStop = ch.onStop;
+    ch.onStop = null;
+    ch.cleanupListeners?.();
+    ch.cleanupListeners = null;
+    ch.audio.pause();
+    ch.audio.removeAttribute('src');
+    ch.audio.src = '';
+    if (typeof ch.audio.load === 'function') {
+      ch.audio.load();
+    }
+    ch.url = null;
+    notifyStop?.();
+  }
+
+  public async playPreview(url: string, callbacks?: PreviewAudioCallbacks): Promise<boolean> {
+    const cleanUrl = (url || '').trim();
+    if (!cleanUrl) return false;
+
+    this.pauseGlobal();
+    this.pauseAllDecks();
+
+    if (this.previewChannel) {
+      const prevStop = this.previewChannel.onStop;
+      this.previewChannel.onStop = null;
+      this.previewChannel.cleanupListeners?.();
+      this.previewChannel.cleanupListeners = null;
+      prevStop?.();
+    } else {
+      const audio = new Audio();
+      audio.preload = 'auto';
+      // External third-party previews (iTunes/Deezer CDN) may omit CORS headers; avoid tainting error
+      if (cleanUrl.startsWith('/')) {
+        audio.crossOrigin = 'anonymous';
+      }
+      let source: MediaElementAudioSourceNode | null = null;
+      let gain: GainNode | null = null;
+      if (cleanUrl.startsWith('/')) {
+        const ctx = this.tryEnsureContext();
+        if (ctx && typeof ctx.createMediaElementSource === 'function' && typeof ctx.createGain === 'function') {
+          try {
+            source = ctx.createMediaElementSource(audio);
+            gain = ctx.createGain();
+            gain.gain.value = this.globalMuted ? 0 : this.globalVolume;
+            source.connect(gain);
+            if (this.masterGain) gain.connect(this.masterGain);
+            else gain.connect(ctx.destination);
+          } catch {
+            source = null;
+            gain = null;
+          }
+        }
+      }
+      this.previewChannel = {
+        audio,
+        source,
+        gain,
+        url: null,
+        cleanupListeners: null,
+        onStop: null,
+      };
+    }
+
+    const ch = this.previewChannel;
+    ch.url = cleanUrl;
+    ch.onStop = callbacks?.onStop ?? null;
+    ch.audio.muted = this.globalMuted;
+    if (!ch.gain) {
+      ch.audio.volume = this.globalVolume;
+    }
+
+    const onEnded = () => {
+      ch.url = null;
+      ch.onStop = null;
+      ch.cleanupListeners?.();
+      ch.cleanupListeners = null;
+      callbacks?.onEnded?.();
+    };
+    const onError = () => {
+      ch.url = null;
+      ch.onStop = null;
+      ch.cleanupListeners?.();
+      ch.cleanupListeners = null;
+      const code = ch.audio.error?.code;
+      callbacks?.onError?.(
+        code ? `Falha ao reproduzir prévia (código ${code}).` : 'Não foi possível reproduzir esta prévia de áudio.',
+      );
+    };
+    ch.audio.addEventListener('ended', onEnded);
+    ch.audio.addEventListener('error', onError);
+    ch.cleanupListeners = () => {
+      ch.audio.removeEventListener('ended', onEnded);
+      ch.audio.removeEventListener('error', onError);
+    };
+
+    ch.audio.pause();
+    ch.audio.src = cleanUrl;
+    ch.audio.load();
+
+    try {
+      if (this.ctx?.state === 'suspended') {
+        await this.ctx.resume().catch(() => {});
+      }
+      await ch.audio.play();
+      callbacks?.onPlaying?.();
+      return true;
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.name === 'NotAllowedError'
+          ? 'Reprodução da prévia bloqueada pelo navegador. Tente clicar novamente.'
+          : 'Não foi possível iniciar a reprodução desta prévia.';
+      ch.url = null;
+      ch.onStop = null;
+      ch.cleanupListeners?.();
+      ch.cleanupListeners = null;
+      callbacks?.onError?.(msg);
+      return false;
+    }
+  }
+
+  public getPreviewState(): { isPlaying: boolean; url: string | null } {
+    const ch = this.previewChannel;
+    if (!ch || !ch.url) return { isPlaying: false, url: null };
+    return {
+      isPlaying: !ch.audio.paused && !ch.audio.ended,
+      url: ch.url,
+    };
+  }
+
+  public getActiveAudioSourceInfo(): ActiveAudioSourceInfo {
+    const globalPlaying = Boolean(
+      this.globalChannel && !this.globalChannel.audio.paused && !this.globalChannel.audio.ended,
+    );
+    const deckAPlaying = Boolean(
+      this.decks.A && !this.decks.A.audio.paused && !this.decks.A.audio.ended,
+    );
+    const deckBPlaying = Boolean(
+      this.decks.B && !this.decks.B.audio.paused && !this.decks.B.audio.ended,
+    );
+    const preview = this.getPreviewState();
+
+    let kind: ActiveAudioSourceKind = 'none';
+    let label = 'Sem sinal ativo';
+    if (deckAPlaying && deckBPlaying) {
+      kind = 'master_mix';
+      label = 'Master Mix (Deck A + B)';
+    } else if (globalPlaying && (deckAPlaying || deckBPlaying)) {
+      kind = 'master_mix';
+      label = 'Master Mix';
+    } else if (globalPlaying) {
+      kind = 'global';
+      label = 'Player Global';
+    } else if (deckAPlaying) {
+      kind = 'deck_a';
+      label = 'Deck A';
+    } else if (deckBPlaying) {
+      kind = 'deck_b';
+      label = 'Deck B';
+    } else if (preview.isPlaying) {
+      kind = 'preview';
+      label = 'Prévia de Busca';
+    }
+
+    return {
+      kind,
+      label,
+      globalPlaying,
+      deckAPlaying,
+      deckBPlaying,
+      previewPlaying: preview.isPlaying,
+      previewUrl: preview.url,
+    };
+  }
+
+  public getMasterTimeDomainData(): { samples: Float32Array; sampleRate: number } | null {
+    if (!this.masterAnalyser || !this.ctx || !this.masterTimeDomain) return null;
+    if (typeof this.masterAnalyser.getFloatTimeDomainData !== 'function') return null;
+    this.masterAnalyser.getFloatTimeDomainData(this.masterTimeDomain);
+    return {
+      samples: this.masterTimeDomain,
+      sampleRate: this.ctx.sampleRate,
+    };
+  }
+
   private ensureDeck(deck: DeckId): DeckGraph {
     const ctx = this.ensureContext();
     const existing = this.decks[deck];
@@ -489,6 +711,7 @@ class DualDeckAudioEngine {
   }
 
   public async play(deck: DeckId): Promise<void> {
+    this.stopPreview();
     this.pauseGlobal();
     const graph = this.ensureDeck(deck);
     if (this.ctx?.state === 'suspended') {

@@ -36,14 +36,16 @@ export const PlaybackQueuePanel: React.FC = () => {
   return (
     <aside
       aria-label="Fila de reprodução global"
-      className="fixed right-3 bottom-24 z-50 w-[360px] max-w-[calc(100vw-1.5rem)] max-h-[70vh] studio-panel-elevated shadow-2xl flex flex-col overflow-hidden"
+      className="fixed right-3 bottom-[84px] z-50 w-[360px] max-w-[calc(100vw-1.5rem)] max-h-[70vh] studio-panel-elevated shadow-2xl flex flex-col overflow-hidden"
     >
-      <div className="px-3.5 py-2.5 border-b border-[#242C3D] bg-[#0E1118] flex items-center justify-between gap-2">
+      <div className="px-3.5 py-2.5 border-b border-[#282E3A] bg-[#14171D] flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
-          <ListMusic className="w-4 h-4 text-cyan-400 shrink-0" />
+          <ListMusic className="w-4 h-4 text-[#22A8D8] shrink-0" />
           <div className="truncate">
-            <div className="text-xs font-bold text-white uppercase tracking-wide">Fila Global</div>
-            <div className="text-[10px] font-mono-tech text-slate-400">
+            <div className="text-xs font-semibold text-[#EEF1F6] uppercase tracking-wide">
+              Fila Global
+            </div>
+            <div className="text-[10px] font-mono-tech text-[#9BA6B8]">
               {queue.total_items} {queue.total_items === 1 ? 'faixa' : 'faixas'} • backend
             </div>
           </div>
@@ -55,8 +57,8 @@ export const PlaybackQueuePanel: React.FC = () => {
             aria-label="Alternar aleatório na fila"
             className={`p-1.5 rounded border text-xs ${
               queue.shuffle_enabled
-                ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
-                : 'bg-[#0B0D12] border-[#1E2634] text-slate-400 hover:text-white'
+                ? 'bg-[#22A8D8]/16 border-[#22A8D8]/45 text-[#58C4EA]'
+                : 'bg-[#1C2028] border-[#282E3A] text-[#9BA6B8] hover:text-[#EEF1F6]'
             }`}
           >
             <Shuffle className="w-3.5 h-3.5" />
@@ -67,8 +69,8 @@ export const PlaybackQueuePanel: React.FC = () => {
             aria-label="Alternar repetição na fila"
             className={`p-1.5 rounded border text-xs ${
               queue.repeat_mode !== 'off'
-                ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
-                : 'bg-[#0B0D12] border-[#1E2634] text-slate-400 hover:text-white'
+                ? 'bg-[#22A8D8]/16 border-[#22A8D8]/45 text-[#58C4EA]'
+                : 'bg-[#1C2028] border-[#282E3A] text-[#9BA6B8] hover:text-[#EEF1F6]'
             }`}
           >
             {queue.repeat_mode === 'one' ? (
@@ -83,7 +85,7 @@ export const PlaybackQueuePanel: React.FC = () => {
             disabled={queue.total_items === 0}
             aria-label="Limpar fila"
             title="Limpar fila"
-            className="p-1.5 rounded bg-[#0B0D12] border border-[#1E2634] text-slate-400 hover:text-rose-300 disabled:opacity-40"
+            className="p-1.5 rounded bg-[#1C2028] border border-[#282E3A] text-[#9BA6B8] hover:text-[#FCA5A5] disabled:opacity-40"
           >
             <Trash2 className="w-3.5 h-3.5" />
           </button>
@@ -91,7 +93,7 @@ export const PlaybackQueuePanel: React.FC = () => {
             type="button"
             onClick={() => setQueueOpen(false)}
             aria-label="Fechar painel da fila"
-            className="p-1.5 rounded hover:bg-[#1A202C] text-slate-400 hover:text-white"
+            className="p-1.5 rounded hover:bg-[#232833] text-[#9BA6B8] hover:text-[#EEF1F6]"
           >
             <X className="w-4 h-4" />
           </button>
@@ -100,20 +102,22 @@ export const PlaybackQueuePanel: React.FC = () => {
 
       <div className="p-3 overflow-y-auto space-y-3 text-xs flex-1">
         {queue.total_items === 0 ? (
-          <div className="py-8 text-center text-slate-500">
+          <div className="py-8 text-center text-[#6E798C]">
             A fila do backend está vazia. Adicione faixas da Biblioteca, Playlists ou Busca.
           </div>
         ) : (
           <>
             {queue.current_item && (
               <div className="space-y-1">
-                <div className="text-[10px] font-mono-tech uppercase text-cyan-400">Tocando Agora</div>
-                <div className="p-2 rounded bg-cyan-500/10 border border-cyan-500/35 flex items-center justify-between gap-2">
+                <div className="text-[10px] font-mono-tech uppercase text-[#58C4EA]">
+                  Tocando Agora
+                </div>
+                <div className="p-2 rounded bg-[#22A8D8]/10 border border-[#22A8D8]/35 flex items-center justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="font-semibold text-white truncate">
+                    <div className="font-semibold text-[#EEF1F6] truncate">
                       {currentTrack?.title || `Faixa #${queue.current_item.track_id}`}
                     </div>
-                    <div className="text-[11px] text-slate-400 truncate">
+                    <div className="text-[11px] text-[#9BA6B8] truncate">
                       {currentTrack?.artist || 'Biblioteca OmniPlaylist'}
                     </div>
                   </div>
@@ -121,7 +125,7 @@ export const PlaybackQueuePanel: React.FC = () => {
                     type="button"
                     onClick={() => void removeFromQueue(queue.current_item!.item_id)}
                     aria-label="Remover item atual da fila"
-                    className="p-1 text-slate-400 hover:text-rose-300"
+                    className="p-1 text-[#9BA6B8] hover:text-[#FCA5A5]"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -131,7 +135,7 @@ export const PlaybackQueuePanel: React.FC = () => {
 
             {upcomingTracks.length > 0 && (
               <div className="space-y-1">
-                <div className="text-[10px] font-mono-tech uppercase text-slate-400">
+                <div className="text-[10px] font-mono-tech uppercase text-[#9BA6B8]">
                   Próximas ({upcomingTracks.length})
                 </div>
                 <div className="space-y-1">
@@ -140,19 +144,19 @@ export const PlaybackQueuePanel: React.FC = () => {
                     return (
                       <div
                         key={item.item_id}
-                        className="p-2 rounded bg-[#0B0D12] border border-[#1A202C] flex items-center justify-between gap-2 hover:border-[#2B354A]"
+                        className="p-2 rounded bg-[#0D0F13] border border-[#242A36] flex items-center justify-between gap-2 hover:border-[#343C4C]"
                       >
                         <button
                           type="button"
                           onClick={() => void playNowInQueue(item.track_id)}
                           className="flex items-center gap-2 min-w-0 flex-1 text-left group"
                         >
-                          <Play className="w-3 h-3 text-slate-500 group-hover:text-cyan-400 shrink-0" />
+                          <Play className="w-3 h-3 text-[#6E798C] group-hover:text-[#22A8D8] shrink-0" />
                           <div className="min-w-0">
-                            <div className="font-medium text-slate-200 group-hover:text-white truncate">
+                            <div className="font-medium text-[#C5CDD9] group-hover:text-[#EEF1F6] truncate">
                               {item.track?.title || `Faixa #${item.track_id}`}
                             </div>
-                            <div className="text-[10px] text-slate-500 truncate">
+                            <div className="text-[10px] text-[#6E798C] truncate">
                               {item.track?.artist || (item.priority ? 'Prioridade' : 'Na fila')}
                             </div>
                           </div>
@@ -163,7 +167,7 @@ export const PlaybackQueuePanel: React.FC = () => {
                             disabled={globalIdx <= 0}
                             onClick={() => void reorderQueue(globalIdx, globalIdx - 1)}
                             aria-label="Mover faixa para cima"
-                            className="p-1 text-slate-400 hover:text-white disabled:opacity-30"
+                            className="p-1 text-[#9BA6B8] hover:text-[#EEF1F6] disabled:opacity-30"
                           >
                             <ArrowUp className="w-3 h-3" />
                           </button>
@@ -172,7 +176,7 @@ export const PlaybackQueuePanel: React.FC = () => {
                             disabled={globalIdx < 0 || globalIdx >= queue.items.length - 1}
                             onClick={() => void reorderQueue(globalIdx, globalIdx + 1)}
                             aria-label="Mover faixa para baixo"
-                            className="p-1 text-slate-400 hover:text-white disabled:opacity-30"
+                            className="p-1 text-[#9BA6B8] hover:text-[#EEF1F6] disabled:opacity-30"
                           >
                             <ArrowDown className="w-3 h-3" />
                           </button>
@@ -180,7 +184,7 @@ export const PlaybackQueuePanel: React.FC = () => {
                             type="button"
                             onClick={() => void removeFromQueue(item.item_id)}
                             aria-label="Remover item da fila"
-                            className="p-1 text-slate-400 hover:text-rose-300"
+                            className="p-1 text-[#9BA6B8] hover:text-[#FCA5A5]"
                           >
                             <Trash2 className="w-3 h-3" />
                           </button>
@@ -194,24 +198,24 @@ export const PlaybackQueuePanel: React.FC = () => {
 
             {previousTracks.length > 0 && (
               <div className="space-y-1">
-                <div className="text-[10px] font-mono-tech uppercase text-slate-500">
+                <div className="text-[10px] font-mono-tech uppercase text-[#6E798C]">
                   Anteriores na Fila ({previousTracks.length})
                 </div>
                 <div className="space-y-1">
                   {previousTracks.map((item) => (
                     <div
                       key={item.item_id}
-                      className="p-2 rounded bg-[#0B0D12]/70 border border-[#151A24] flex items-center justify-between gap-2 opacity-80"
+                      className="p-2 rounded bg-[#0D0F13]/70 border border-[#1E232E] flex items-center justify-between gap-2 opacity-80"
                     >
                       <button
                         type="button"
                         onClick={() => void playNowInQueue(item.track_id)}
                         className="min-w-0 flex-1 text-left"
                       >
-                        <div className="text-slate-300 truncate">
+                        <div className="text-[#C5CDD9] truncate">
                           {item.track?.title || `Faixa #${item.track_id}`}
                         </div>
-                        <div className="text-[10px] text-slate-500 truncate">
+                        <div className="text-[10px] text-[#6E798C] truncate">
                           {item.track?.artist || 'Anterior'}
                         </div>
                       </button>
@@ -219,7 +223,7 @@ export const PlaybackQueuePanel: React.FC = () => {
                         type="button"
                         onClick={() => void removeFromQueue(item.item_id)}
                         aria-label="Remover faixa anterior da fila"
-                        className="p-1 text-slate-500 hover:text-rose-300"
+                        className="p-1 text-[#6E798C] hover:text-[#FCA5A5]"
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>
@@ -234,4 +238,3 @@ export const PlaybackQueuePanel: React.FC = () => {
     </aside>
   );
 };
-

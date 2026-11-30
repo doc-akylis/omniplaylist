@@ -3,12 +3,12 @@ import {
   AlertTriangle,
   ListMusic,
   Maximize2,
-  Music2,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import { usePlayer } from '../../context/playerContextValue';
+import { TrackArtwork } from '../ui/TrackArtwork';
 import { PlayerControls } from './PlayerControls';
 import { formatSourceTierBadge } from './playerFormatters';
 
@@ -58,19 +58,19 @@ export const PersistentPlayerBar: React.FC = () => {
   return (
     <footer
       aria-label="Barra persistente do player global"
-      className="fixed bottom-0 left-0 right-0 z-40 bg-[#0E1118]/95 backdrop-blur border-t border-[#1E2634] px-3 py-2"
+      className="shrink-0 z-30 bg-[#14171D] border-t border-[#282E3A] px-3.5 py-2"
     >
       {error && (
-        <div className="mb-1.5 px-2.5 py-1 rounded bg-rose-500/15 border border-rose-500/35 text-rose-200 text-[11px] flex items-center justify-between gap-2">
+        <div className="mb-1.5 px-2.5 py-1 rounded bg-[#EF4444]/12 border border-[#EF4444]/35 text-[#FCA5A5] text-[11px] flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
-            <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            <AlertTriangle className="w-3.5 h-3.5 text-[#F87171] shrink-0" />
             <span className="truncate">{error}</span>
           </div>
           <button
             type="button"
             onClick={clearError}
             aria-label="Fechar aviso de erro"
-            className="text-rose-300 hover:text-white shrink-0"
+            className="text-[#FCA5A5] hover:text-white shrink-0"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -80,22 +80,17 @@ export const PersistentPlayerBar: React.FC = () => {
       <div className="grid grid-cols-1 md:grid-cols-12 items-center gap-3">
         {/* Left: Cover + Track Info + Source Badge */}
         <div className="md:col-span-4 flex items-center gap-2.5 min-w-0">
-          {cover ? (
-            <img
-              src={cover}
-              alt={currentTrack?.title || 'Capa da faixa'}
-              className="w-11 h-11 rounded object-cover border border-[#242C3D] bg-[#0B0D12] shrink-0"
-            />
-          ) : (
-            <div className="w-11 h-11 rounded border border-[#242C3D] bg-[#0B0D12] flex items-center justify-center shrink-0">
-              <Music2 className="w-5 h-5 text-cyan-400/70" />
-            </div>
-          )}
+          <TrackArtwork
+            src={cover}
+            alt={currentTrack?.title || 'Capa da faixa'}
+            size="md"
+          />
 
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 min-w-0">
-              <span className="text-xs font-bold text-white truncate">
-                {currentTrack?.title || (hasTrack ? `Faixa #${activeSession?.track_id}` : 'Player Híbrido Global')}
+              <span className="text-xs font-semibold text-[#EEF1F6] truncate">
+                {currentTrack?.title ||
+                  (hasTrack ? `Faixa #${activeSession?.track_id}` : 'Player Híbrido Global')}
               </span>
               {selectedSource && (
                 <span
@@ -105,7 +100,7 @@ export const PersistentPlayerBar: React.FC = () => {
                 </span>
               )}
             </div>
-            <div className="text-[11px] text-slate-400 truncate">
+            <div className="text-[11px] text-[#9BA6B8] truncate">
               {currentTrack?.artist ||
                 (restoredFromBackend
                   ? 'Sessão restaurada do backend (pausada)'
@@ -147,10 +142,10 @@ export const PersistentPlayerBar: React.FC = () => {
               type="button"
               onClick={toggleMute}
               aria-label={muted ? 'Ativar som' : 'Silenciar'}
-              className="p-1.5 rounded hover:bg-[#1A202C] text-slate-300 hover:text-white"
+              className="p-1.5 rounded hover:bg-[#232833] text-[#9BA6B8] hover:text-[#EEF1F6]"
             >
               {muted || volume === 0 ? (
-                <VolumeX className="w-4 h-4 text-rose-400" />
+                <VolumeX className="w-4 h-4 text-[#F87171]" />
               ) : (
                 <Volume2 className="w-4 h-4" />
               )}
@@ -173,8 +168,8 @@ export const PersistentPlayerBar: React.FC = () => {
             aria-label="Abrir fila de reprodução"
             className={`px-2 py-1.5 rounded text-[11px] font-mono-tech border inline-flex items-center gap-1 transition-colors ${
               queueOpen
-                ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
-                : 'bg-[#0B0D12] border-[#1E2634] text-slate-300 hover:text-white'
+                ? 'bg-[#22A8D8]/16 border-[#22A8D8]/45 text-[#58C4EA]'
+                : 'bg-[#1C2028] border-[#282E3A] text-[#C5CDD9] hover:text-[#EEF1F6]'
             }`}
           >
             <ListMusic className="w-3.5 h-3.5" />
@@ -188,8 +183,8 @@ export const PersistentPlayerBar: React.FC = () => {
             title="Expandir player"
             className={`p-1.5 rounded border transition-colors ${
               expandedOpen
-                ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
-                : 'bg-[#0B0D12] border-[#1E2634] text-slate-300 hover:text-white'
+                ? 'bg-[#22A8D8]/16 border-[#22A8D8]/45 text-[#58C4EA]'
+                : 'bg-[#1C2028] border-[#282E3A] text-[#C5CDD9] hover:text-[#EEF1F6]'
             }`}
           >
             <Maximize2 className="w-3.5 h-3.5" />
@@ -199,4 +194,3 @@ export const PersistentPlayerBar: React.FC = () => {
     </footer>
   );
 };
-

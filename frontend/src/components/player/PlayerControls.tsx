@@ -71,7 +71,7 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
 
   return (
     <div className="flex flex-col gap-1.5 w-full">
-      <div className="flex items-center justify-center gap-2">
+      <div className="flex items-center justify-center gap-1.5">
         <button
           type="button"
           onClick={onToggleShuffle}
@@ -79,8 +79,8 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
           title={shuffleEnabled ? 'Aleatório ligado' : 'Aleatório desligado'}
           className={`p-1.5 rounded border transition-colors ${
             shuffleEnabled
-              ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
-              : 'bg-[#0B0D12] border-[#1E2634] text-slate-400 hover:text-white'
+              ? 'bg-[#22A8D8]/16 border-[#22A8D8]/45 text-[#58C4EA]'
+              : 'bg-[#1C2028] border-[#282E3A] text-[#9BA6B8] hover:text-[#EEF1F6]'
           }`}
         >
           <Shuffle className="w-3.5 h-3.5" />
@@ -91,7 +91,7 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
           onClick={onPrevious}
           aria-label="Faixa anterior"
           title="Faixa anterior"
-          className="p-1.5 rounded bg-[#0B0D12] border border-[#1E2634] text-slate-300 hover:text-white hover:border-slate-500"
+          className="p-1.5 rounded bg-[#1C2028] border border-[#282E3A] text-[#C5CDD9] hover:text-[#EEF1F6] hover:border-[#3A4356]"
         >
           <SkipBack className="w-4 h-4" />
         </button>
@@ -102,7 +102,7 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
           disabled={!hasTrack && !isLoading}
           aria-label={isPlaying ? 'Pausar' : 'Reproduzir'}
           title={isPlaying ? 'Pausar' : 'Reproduzir'}
-          className="w-9 h-9 rounded-full bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-[#0B0D12] flex items-center justify-center shadow-[0_0_12px_rgba(56,189,248,0.35)] transition-colors"
+          className="w-8 h-8 rounded-full bg-[#22A8D8] hover:bg-[#38B8E6] disabled:opacity-40 text-[#0B0E13] flex items-center justify-center transition-colors"
         >
           {isLoading ? (
             <Loader2 className="w-4 h-4 animate-spin" />
@@ -118,7 +118,7 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
           onClick={onNext}
           aria-label="Próxima faixa"
           title="Próxima faixa"
-          className="p-1.5 rounded bg-[#0B0D12] border border-[#1E2634] text-slate-300 hover:text-white hover:border-slate-500"
+          className="p-1.5 rounded bg-[#1C2028] border border-[#282E3A] text-[#C5CDD9] hover:text-[#EEF1F6] hover:border-[#3A4356]"
         >
           <SkipForward className="w-4 h-4" />
         </button>
@@ -129,7 +129,7 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
           disabled={!hasTrack}
           aria-label="Parar reprodução"
           title="Parar reprodução"
-          className="p-1.5 rounded bg-[#0B0D12] border border-[#1E2634] text-slate-400 hover:text-rose-300 disabled:opacity-40"
+          className="p-1.5 rounded bg-[#1C2028] border border-[#282E3A] text-[#9BA6B8] hover:text-[#FCA5A5] disabled:opacity-40"
         >
           <Square className="w-3.5 h-3.5" />
         </button>
@@ -141,8 +141,8 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
           title={repeatTitle}
           className={`p-1.5 rounded border transition-colors ${
             repeatMode !== 'off'
-              ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
-              : 'bg-[#0B0D12] border-[#1E2634] text-slate-400 hover:text-white'
+              ? 'bg-[#22A8D8]/16 border-[#22A8D8]/45 text-[#58C4EA]'
+              : 'bg-[#1C2028] border-[#282E3A] text-[#9BA6B8] hover:text-[#EEF1F6]'
           }`}
         >
           {repeatMode === 'one' ? (
@@ -158,10 +158,10 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
               type="button"
               onClick={onToggleMute}
               aria-label={muted ? 'Ativar som' : 'Silenciar'}
-              className="p-1 text-slate-400 hover:text-white"
+              className="p-1 text-[#9BA6B8] hover:text-[#EEF1F6]"
             >
               {muted || volume === 0 ? (
-                <VolumeX className="w-4 h-4 text-rose-400" />
+                <VolumeX className="w-4 h-4 text-[#F87171]" />
               ) : (
                 <Volume2 className="w-4 h-4" />
               )}
@@ -180,7 +180,7 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
         )}
       </div>
 
-      <div className="flex items-center gap-2 text-[10px] font-mono-tech text-slate-400">
+      <div className="flex items-center gap-2 text-[10px] font-mono-tech text-[#9BA6B8]">
         <span className="w-9 text-right">{formatPlaybackTime(currentTime)}</span>
         <input
           type="range"
@@ -199,4 +199,3 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
     </div>
   );
 };
-

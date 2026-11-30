@@ -500,6 +500,8 @@ export interface DeckState {
   trimGain: number;
   hotCues: HotCue[];
   waveform: RgbWaveformPeaks | null;
+  waveformStatus?: 'idle' | 'loading' | 'ready' | 'error';
+  waveformError?: string | null;
   rmsL: number;
   rmsR: number;
   peakL: number;

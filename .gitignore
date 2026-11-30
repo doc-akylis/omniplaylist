@@ -44,7 +44,7 @@ exports/
 # ==========================================
 # Mídia, Downloads & Caches Temporários
 # ==========================================
-downloads/
+/downloads/
 media/
 music/
 cache/

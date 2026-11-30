@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Activity,
+  ArrowDownUp,
   CopyCheck,
-  Database,
   Fingerprint,
   Gauge,
   GitCompare,
@@ -9,13 +10,19 @@ import {
   ListPlus,
   Loader2,
   Play,
+  RefreshCw,
   Save,
+  Search,
   ShieldCheck,
-  Sparkles,
   Waves,
+  X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import { AbComparisonModal } from '../components/AbComparisonModal';
+import { Badge } from '../components/ui/Badge';
+import { Button } from '../components/ui/Button';
+import { EmptyState } from '../components/ui/States';
+import { TrackArtwork } from '../components/ui/TrackArtwork';
 import { useOptionalPlayer } from '../context/playerContextValue';
 import type { AbComparisonResponse, DuplicateGroup, UnifiedTrack } from '../types/music';
 import { getCamelotColor } from '../utils/camelot';
@@ -25,17 +32,35 @@ interface LibraryManagerViewProps {
   wsLastEvent: Record<string, unknown> | null;
   qualityFilter?: string;
   onClearQualityFilter?: () => void;
+  onInspectInSpectrum?: (trackId: number) => void;
   onRefreshTracks: () => void;
 }
+
+type SortCol = 'title' | 'bpm' | 'camelot' | 'codec' | 'score';
+
+const QUICK_FILTERS: Array<{ id: string; label: string }> = [
+  { id: 'ALL', label: 'Todas' },
+  { id: 'COMPLETE', label: 'Completas' },
+  { id: 'PREVIEW', label: 'Previews' },
+  { id: 'LOSSLESS_SOURCE', label: 'Lossless' },
+  { id: 'FAKE_UPSCALE', label: 'Fake Upscale' },
+  { id: 'UNANALYZED', label: 'Sem Análise' },
+];
 
 export const LibraryManagerView: React.FC<LibraryManagerViewProps> = ({
   tracks,
   wsLastEvent,
   qualityFilter = 'ALL',
   onClearQualityFilter,
+  onInspectInSpectrum,
   onRefreshTracks,
 }) => {
   const [selectedId, setSelectedId] = useState<number | null>(tracks[0]?.id ?? null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [localFilter, setLocalFilter] = useState<string>('ALL');
+  const [sortCol, setSortCol] = useState<SortCol>('title');
+  const [sortAsc, setSortAsc] = useState(true);
+  const [checkedIds, setCheckedIds] = useState<Set<number>>(new Set());
   const [compareTrackId, setCompareTrackId] = useState<string>('');
   const [abCompare, setAbCompare] = useState<AbComparisonResponse | null>(null);
   const [formState, setFormState] = useState<{
@@ -68,6 +93,8 @@ export const LibraryManagerView: React.FC<LibraryManagerViewProps> = ({
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const player = useOptionalPlayer();
+
+  const activeFilter = qualityFilter !== 'ALL' ? qualityFilter : localFilter;
 
   const selected = useMemo(
     () => tracks.find((t) => t.id === selectedId) || tracks[0] || null,
@@ -120,22 +147,105 @@ export const LibraryManagerView: React.FC<LibraryManagerViewProps> = ({
   };
 
   const displayedTracks = useMemo(() => {
-    if (!qualityFilter || qualityFilter === 'ALL') return tracks;
-    return tracks.filter((t) => {
-      if (qualityFilter === 'COMPLETE') return Boolean(t.local_path && !t.is_preview);
-      if (qualityFilter === 'PREVIEW') return Boolean(t.is_preview || (!t.local_path && t.preview_url));
-      if (qualityFilter === 'LOSSLESS_SOURCE') return t.source_classification === 'LOSSLESS_SOURCE';
-      if (qualityFilter === 'LOSSY_SOURCE') return t.source_classification === 'LOSSY_SOURCE';
-      if (qualityFilter === 'UNKNOWN_SOURCE') return (t.source_classification || 'UNKNOWN_SOURCE') === 'UNKNOWN_SOURCE';
-      if (qualityFilter === 'FAKE_UPSCALE') return Boolean(t.is_fake_upscale || t.upscale_status === 'LIKELY_UPSCALE' || t.upscale_status === 'SUSPECTED_UPSCALE');
-      if (qualityFilter === 'CORRUPTED') return Boolean(t.is_corrupted);
-      if (qualityFilter === 'CLIPPING') return (t.clipping_count || 0) > 0;
-      if (qualityFilter === 'CRITICAL_PEAK') return t.true_peak_dbfs != null && t.true_peak_dbfs > -0.1;
-      if (qualityFilter === 'UNANALYZED') return !t.quality_analyzed_at;
-      if (qualityFilter === 'UPGRADE_AVAILABLE') return Boolean(t.is_preview || t.is_fake_upscale || (t.bitrate_kbps != null && t.bitrate_kbps > 0 && t.bitrate_kbps < 256));
-      return true;
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = tracks.filter((t) => {
+      if (activeFilter !== 'ALL') {
+        if (activeFilter === 'COMPLETE' && !(t.local_path && !t.is_preview)) return false;
+        if (activeFilter === 'PREVIEW' && !(t.is_preview || (!t.local_path && t.preview_url)))
+          return false;
+        if (activeFilter === 'LOSSLESS_SOURCE' && t.source_classification !== 'LOSSLESS_SOURCE')
+          return false;
+        if (activeFilter === 'LOSSY_SOURCE' && t.source_classification !== 'LOSSY_SOURCE')
+          return false;
+        if (
+          activeFilter === 'UNKNOWN_SOURCE' &&
+          (t.source_classification || 'UNKNOWN_SOURCE') !== 'UNKNOWN_SOURCE'
+        )
+          return false;
+        if (
+          activeFilter === 'FAKE_UPSCALE' &&
+          !(
+            t.is_fake_upscale ||
+            t.upscale_status === 'LIKELY_UPSCALE' ||
+            t.upscale_status === 'SUSPECTED_UPSCALE'
+          )
+        )
+          return false;
+        if (activeFilter === 'CORRUPTED' && !t.is_corrupted) return false;
+        if (activeFilter === 'CLIPPING' && (t.clipping_count || 0) <= 0) return false;
+        if (
+          activeFilter === 'CRITICAL_PEAK' &&
+          !(t.true_peak_dbfs != null && t.true_peak_dbfs > -0.1)
+        )
+          return false;
+        if (activeFilter === 'UNANALYZED' && Boolean(t.quality_analyzed_at)) return false;
+        if (
+          activeFilter === 'UPGRADE_AVAILABLE' &&
+          !(
+            t.is_preview ||
+            t.is_fake_upscale ||
+            (t.bitrate_kbps != null && t.bitrate_kbps > 0 && t.bitrate_kbps < 256)
+          )
+        )
+          return false;
+      }
+
+      if (!q) return true;
+      return `${t.title} ${t.artist} ${t.album || ''} ${t.isrc || ''} ${t.camelot_code || ''} ${
+        t.codec || ''
+      } ${t.genres_raw}`
+        .toLowerCase()
+        .includes(q);
     });
-  }, [tracks, qualityFilter]);
+
+    return [...filtered].sort((a, b) => {
+      let cmp = 0;
+      if (sortCol === 'title') cmp = a.title.localeCompare(b.title);
+      else if (sortCol === 'bpm') cmp = (a.bpm || 0) - (b.bpm || 0);
+      else if (sortCol === 'camelot')
+        cmp = (a.camelot_code || '').localeCompare(b.camelot_code || '');
+      else if (sortCol === 'codec') cmp = (a.codec || '').localeCompare(b.codec || '');
+      else if (sortCol === 'score') cmp = (a.car_audio_score || 0) - (b.car_audio_score || 0);
+      return sortAsc ? cmp : -cmp;
+    });
+  }, [tracks, activeFilter, searchQuery, sortCol, sortAsc]);
+
+  const toggleSort = (col: SortCol) => {
+    if (sortCol === col) setSortAsc(!sortAsc);
+    else {
+      setSortCol(col);
+      setSortAsc(true);
+    }
+  };
+
+  const toggleCheck = (id: number) => {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const allVisibleChecked =
+    displayedTracks.length > 0 && displayedTracks.every((t) => checkedIds.has(t.id));
+
+  const toggleAllVisible = () => {
+    if (allVisibleChecked) {
+      setCheckedIds(new Set());
+    } else {
+      setCheckedIds(new Set(displayedTracks.map((t) => t.id)));
+    }
+  };
+
+  const handleQueueChecked = async () => {
+    if (!player || checkedIds.size === 0) return;
+    const ids = displayedTracks.filter((t) => checkedIds.has(t.id)).map((t) => t.id);
+    if (ids.length === 0) return;
+    await player.addToQueue(ids);
+    setFeedback(`${ids.length} faixa(s) adicionada(s) à fila global.`);
+    setCheckedIds(new Set());
+  };
 
   const handleSaveMetadata = async () => {
     if (!selected) return;
@@ -161,7 +271,9 @@ export const LibraryManagerView: React.FC<LibraryManagerViewProps> = ({
     }
   };
 
-  const handleSingleAction = async (kind: 'enrich' | 'acoustid' | 'tech' | 'musical' | 'quality') => {
+  const handleSingleAction = async (
+    kind: 'enrich' | 'acoustid' | 'tech' | 'musical' | 'quality',
+  ) => {
     if (!selected) return;
     setBusy(kind);
     setFeedback(null);
@@ -186,7 +298,9 @@ export const LibraryManagerView: React.FC<LibraryManagerViewProps> = ({
       } else {
         const rep = await apiClient.analyzeTrackQuality(selected.id, true);
         setFeedback(
-          `Qualidade v2.1: ${rep.quality_intelligence.source_classification} • Car Score ${rep.quality_intelligence.car_audio_score ?? '—'}/100`,
+          `Qualidade: ${rep.quality_intelligence.source_classification} • Car Score ${
+            rep.quality_intelligence.car_audio_score ?? '—'
+          }/100`,
         );
       }
       onRefreshTracks();
@@ -249,72 +363,127 @@ export const LibraryManagerView: React.FC<LibraryManagerViewProps> = ({
 
   return (
     <div className="flex flex-col gap-3">
-      {/* Batch Toolbar */}
-      <div className="studio-panel p-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
-          <Database className="w-5 h-5 text-cyan-400" />
-          <div>
-            <h1 className="text-sm font-bold text-white uppercase tracking-wide">
-              Biblioteca Unificada & Beets-Style Metadata Manager
-            </h1>
-            <p className="text-[11px] text-slate-400">
-              Deduplicação por ISRC/metadata, identificação AcoustID, MusicBrainz/CAA, e processamento em lote FFmpeg + Librosa
-            </p>
+      {/* Search, Filters & Batch Actions */}
+      <div className="studio-panel p-3 flex flex-col gap-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="relative flex-1 min-w-[220px] max-w-md">
+            <Search className="w-3.5 h-3.5 text-[#6E798C] absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Buscar título, artista, álbum, ISRC, Camelot..."
+              aria-label="Filtrar biblioteca"
+              className="studio-input w-full pl-8 pr-3 py-1.5 text-xs"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              variant="secondary"
+              size="xs"
+              disabled={busy !== null}
+              onClick={() => void handleBatch('quality')}
+              leftIcon={<ShieldCheck className="w-3.5 h-3.5 text-[#4ADE80]" />}
+            >
+              Qualidade Lote
+            </Button>
+            <Button
+              variant="secondary"
+              size="xs"
+              disabled={busy !== null}
+              onClick={() => void handleBatch('enrich')}
+              leftIcon={<RefreshCw className="w-3.5 h-3.5 text-[#58C4EA]" />}
+            >
+              Enriquecer Lote
+            </Button>
+            <Button
+              variant="secondary"
+              size="xs"
+              disabled={busy !== null}
+              onClick={() => void handleBatch('tech')}
+              leftIcon={<Gauge className="w-3.5 h-3.5 text-[#22A8D8]" />}
+            >
+              FFmpeg Lote
+            </Button>
+            <Button
+              variant="secondary"
+              size="xs"
+              disabled={busy !== null}
+              onClick={() => void handleBatch('musical')}
+              leftIcon={<Waves className="w-3.5 h-3.5 text-[#8B9CF4]" />}
+            >
+              Librosa Lote
+            </Button>
+            <Button
+              variant="secondary"
+              size="xs"
+              disabled={busy !== null}
+              onClick={() => void scanDuplicates()}
+              leftIcon={<CopyCheck className="w-3.5 h-3.5 text-[#FBBF24]" />}
+            >
+              Duplicatas
+            </Button>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {qualityFilter !== 'ALL' && onClearQualityFilter && (
-            <button
-              onClick={onClearQualityFilter}
-              className="px-2.5 py-1.5 rounded text-xs font-mono-tech bg-rose-500/15 text-rose-300 border border-rose-500/30"
-            >
-              Filtro: {qualityFilter} ({displayedTracks.length}) ×
-            </button>
+        {/* Filter Chips & Multi-select Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#242A36]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {qualityFilter !== 'ALL' && onClearQualityFilter ? (
+              <button
+                type="button"
+                onClick={onClearQualityFilter}
+                className="px-2 py-0.5 rounded text-[11px] font-mono-tech bg-[#22A8D8]/16 text-[#58C4EA] border border-[#22A8D8]/40 inline-flex items-center gap-1"
+              >
+                Filtro Dashboard: {qualityFilter} ({displayedTracks.length}) <X className="w-3 h-3" />
+              </button>
+            ) : (
+              QUICK_FILTERS.map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setLocalFilter(f.id)}
+                  className={`px-2 py-0.5 rounded text-[11px] border transition-colors ${
+                    activeFilter === f.id
+                      ? 'bg-[#22A8D8]/16 border-[#22A8D8]/45 text-[#58C4EA]'
+                      : 'bg-[#1C2028] border-[#282E3A] text-[#9BA6B8] hover:text-[#EEF1F6]'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))
+            )}
+          </div>
+
+          {checkedIds.size > 0 && (
+            <div className="flex items-center gap-2 text-xs">
+              <Badge tone="accent">{checkedIds.size} selecionada(s)</Badge>
+              {player && (
+                <Button
+                  variant="primary"
+                  size="xs"
+                  leftIcon={<ListPlus className="w-3.5 h-3.5" />}
+                  onClick={() => void handleQueueChecked()}
+                >
+                  Adicionar à Fila
+                </Button>
+              )}
+              <Button variant="ghost" size="xs" onClick={() => setCheckedIds(new Set())}>
+                Limpar
+              </Button>
+            </div>
           )}
-          <button
-            onClick={() => handleBatch('quality')}
-            disabled={busy !== null}
-            className="px-2.5 py-1.5 rounded text-xs font-mono-tech bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 inline-flex items-center gap-1"
-          >
-            <ShieldCheck className="w-3.5 h-3.5" /> Qualidade Lote
-          </button>
-          <button
-            onClick={() => handleBatch('enrich')}
-            disabled={busy !== null}
-            className="px-2.5 py-1.5 rounded text-xs font-mono-tech bg-sky-500/15 text-sky-300 border border-sky-500/30 hover:bg-sky-500/25 inline-flex items-center gap-1"
-          >
-            <Sparkles className="w-3.5 h-3.5" /> Enriquecer Lote
-          </button>
-          <button
-            onClick={() => handleBatch('tech')}
-            disabled={busy !== null}
-            className="px-2.5 py-1.5 rounded text-xs font-mono-tech bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 hover:bg-cyan-500/25 inline-flex items-center gap-1"
-          >
-            <Gauge className="w-3.5 h-3.5" /> FFmpeg Lote
-          </button>
-          <button
-            onClick={() => handleBatch('musical')}
-            disabled={busy !== null}
-            className="px-2.5 py-1.5 rounded text-xs font-mono-tech bg-purple-500/15 text-purple-300 border border-purple-500/30 hover:bg-purple-500/25 inline-flex items-center gap-1"
-          >
-            <Waves className="w-3.5 h-3.5" /> Librosa Lote
-          </button>
-          <button
-            onClick={scanDuplicates}
-            disabled={busy !== null}
-            className="px-2.5 py-1.5 rounded text-xs font-mono-tech bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25 inline-flex items-center gap-1"
-          >
-            <CopyCheck className="w-3.5 h-3.5" /> Duplicatas
-          </button>
         </div>
       </div>
 
-      {/* Live WebSocket Batch Event Banner */}
+      {/* Feedback / WS Banner */}
       {(wsLastEvent || feedback) && (
-        <div className="studio-panel px-3 py-2 flex items-center justify-between text-xs font-mono-tech border-l-4 border-l-cyan-400">
-          <span className="text-cyan-300">{feedback || `Evento WS: ${JSON.stringify(wsLastEvent)}`}</span>
-          {busy && <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />}
+        <div className="studio-panel px-3 py-2 flex items-center justify-between text-xs font-mono-tech border-l-2 border-l-[#22A8D8]">
+          <span className="text-[#8BD9F4]">
+            {feedback || `Evento WS: ${JSON.stringify(wsLastEvent)}`}
+          </span>
+          {busy && <Loader2 className="w-4 h-4 animate-spin text-[#22A8D8]" />}
         </div>
       )}
 
@@ -322,36 +491,30 @@ export const LibraryManagerView: React.FC<LibraryManagerViewProps> = ({
       {showDuplicates && (
         <div className="studio-panel p-3 flex flex-col gap-2">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-amber-300 uppercase">
+            <span className="text-xs font-semibold text-[#FBBF24] uppercase">
               Grupos de Duplicatas Detectados ({duplicates.length})
             </span>
-            <button
-              onClick={() => setShowDuplicates(false)}
-              className="text-xs text-slate-400 hover:text-white"
-            >
+            <Button variant="ghost" size="xs" onClick={() => setShowDuplicates(false)}>
               Fechar
-            </button>
+            </Button>
           </div>
           {duplicates.length === 0 ? (
-            <div className="text-xs text-emerald-400">Nenhuma duplicata encontrada na biblioteca.</div>
+            <div className="text-xs text-[#4ADE80]">Nenhuma duplicata encontrada na biblioteca.</div>
           ) : (
             <div className="space-y-2">
               {duplicates.map((g) => (
                 <div
                   key={g.primary.id}
-                  className="bg-[#0B0D12] border border-[#1E2634] rounded p-2.5 flex items-center justify-between gap-2"
+                  className="studio-inset p-2.5 flex items-center justify-between gap-2"
                 >
                   <div className="text-xs">
-                    <span className="font-bold text-white">{g.primary.title}</span> —{' '}
-                    <span className="text-slate-400">{g.primary.artist}</span>{' '}
-                    <span className="text-amber-400 font-mono-tech">({g.count} cópias)</span>
+                    <span className="font-semibold text-[#EEF1F6]">{g.primary.title}</span> —{' '}
+                    <span className="text-[#9BA6B8]">{g.primary.artist}</span>{' '}
+                    <span className="text-[#FBBF24] font-mono-tech">({g.count} cópias)</span>
                   </div>
-                  <button
-                    onClick={() => mergeGroup(g)}
-                    className="px-2.5 py-1 rounded text-[11px] font-semibold bg-amber-500 text-[#0B0D12] hover:bg-amber-400"
-                  >
+                  <Button variant="primary" size="xs" onClick={() => void mergeGroup(g)}>
                     Mesclar no Principal
-                  </button>
+                  </Button>
                 </div>
               ))}
             </div>
@@ -359,162 +522,242 @@ export const LibraryManagerView: React.FC<LibraryManagerViewProps> = ({
         </div>
       )}
 
-      {/* Split Layout: Library Table + Beets Inspector */}
+      {/* Main Split: Library Table + Beets Inspector */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
-        <div className="xl:col-span-7 studio-panel p-3 overflow-x-auto max-h-[540px] overflow-y-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead className="bg-[#0B0D12] sticky top-0 text-[10px] font-mono-tech text-slate-400 uppercase border-b border-[#1A202C]">
-              <tr>
-                <th className="py-2 px-2">Faixa</th>
-                <th className="py-2 px-2">ISRC</th>
-                <th className="py-2 px-2">BPM</th>
-                <th className="py-2 px-2">Camelot</th>
-                <th className="py-2 px-2">Status</th>
-                {player && <th className="py-2 px-2 text-right">Player</th>}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#1A202C]">
-              {displayedTracks.map((t) => {
-                const isSel = selected?.id === t.id;
-                return (
-                  <tr
-                    key={t.id}
-                    onClick={() => handleSelectTrack(t)}
-                    className={`cursor-pointer transition-colors ${
-                      isSel ? 'bg-cyan-500/12' : 'hover:bg-[#171D29]'
-                    }`}
+        <div className="xl:col-span-7 studio-panel p-3 overflow-x-auto max-h-[560px] overflow-y-auto">
+          {displayedTracks.length === 0 ? (
+            <EmptyState
+              title="Nenhuma faixa corresponde aos filtros"
+              description="Ajuste a busca ou limpe o filtro ativo para visualizar todo o acervo."
+            />
+          ) : (
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="bg-[#14171D] sticky top-0 text-[10px] font-mono-tech text-[#9BA6B8] uppercase border-b border-[#282E3A]">
+                <tr>
+                  <th className="py-2 px-2 w-7">
+                    <input
+                      type="checkbox"
+                      aria-label="Selecionar todas as faixas visíveis"
+                      checked={allVisibleChecked}
+                      onChange={toggleAllVisible}
+                    />
+                  </th>
+                  <th
+                    className="py-2 px-2 cursor-pointer hover:text-[#EEF1F6]"
+                    onClick={() => toggleSort('title')}
                   >
-                    <td className="py-2 px-2 max-w-[240px]">
-                      <div className="font-semibold text-white truncate">{t.title}</div>
-                      <div className="text-[10px] text-slate-400 truncate">
-                        {t.artist} {t.album ? `• ${t.album}` : ''}
-                      </div>
-                    </td>
-                    <td className="py-2 px-2 font-mono-tech text-[11px] text-slate-400">
-                      {t.isrc || '—'}
-                    </td>
-                    <td className="py-2 px-2 font-mono-tech text-slate-200">
-                      {t.bpm ? t.bpm.toFixed(1) : '—'}
-                    </td>
-                    <td className="py-2 px-2">
-                      <span
-                        className="px-1.5 py-0.5 rounded text-[10px] font-mono-tech font-bold text-[#0B0D12]"
-                        style={{ backgroundColor: getCamelotColor(t.camelot_code) }}
-                      >
-                        {t.camelot_code || '—'}
-                      </span>
-                    </td>
-                    <td className="py-2 px-2 text-[10px] font-mono-tech">
-                      <div className="flex gap-1">
-                        {t.analyzed_at && <span className="text-cyan-400">FF</span>}
-                        {t.musical_analyzed_at && <span className="text-purple-400">LB</span>}
-                        {t.quality_analyzed_at && <span className="text-sky-400">Q21</span>}
-                        {t.metadata_enriched_at && <span className="text-emerald-400">EN</span>}
-                        {t.acoustid_id && <span className="text-amber-400">FP</span>}
-                      </div>
-                    </td>
-                    {player && (
+                    <span className="inline-flex items-center gap-1">
+                      Faixa <ArrowDownUp className="w-3 h-3" />
+                    </span>
+                  </th>
+                  <th
+                    className="py-2 px-2 cursor-pointer hover:text-[#EEF1F6]"
+                    onClick={() => toggleSort('codec')}
+                  >
+                    Codec
+                  </th>
+                  <th
+                    className="py-2 px-2 cursor-pointer hover:text-[#EEF1F6]"
+                    onClick={() => toggleSort('bpm')}
+                  >
+                    BPM
+                  </th>
+                  <th
+                    className="py-2 px-2 cursor-pointer hover:text-[#EEF1F6]"
+                    onClick={() => toggleSort('camelot')}
+                  >
+                    Key
+                  </th>
+                  <th
+                    className="py-2 px-2 cursor-pointer hover:text-[#EEF1F6]"
+                    onClick={() => toggleSort('score')}
+                  >
+                    Car
+                  </th>
+                  <th className="py-2 px-2 text-right">Ações</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#1D222D]">
+                {displayedTracks.map((t) => {
+                  const isSel = selected?.id === t.id;
+                  return (
+                    <tr
+                      key={t.id}
+                      onClick={() => handleSelectTrack(t)}
+                      className={`cursor-pointer transition-colors ${
+                        isSel ? 'bg-[#22A8D8]/12' : 'hover:bg-[#1C2028]'
+                      }`}
+                    >
+                      <td className="py-2 px-2" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          aria-label={`Selecionar ${t.title}`}
+                          checked={checkedIds.has(t.id)}
+                          onChange={() => toggleCheck(t.id)}
+                        />
+                      </td>
+                      <td className="py-2 px-2 max-w-[230px]">
+                        <div className="flex items-center gap-2">
+                          <TrackArtwork
+                            src={t.hd_cover_url || t.cover_url}
+                            alt={t.title}
+                            size="xs"
+                          />
+                          <div className="min-w-0">
+                            <div className="font-medium text-[#EEF1F6] truncate">{t.title}</div>
+                            <div className="text-[10px] text-[#9BA6B8] truncate">
+                              {t.artist} {t.album ? `• ${t.album}` : ''}
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="py-2 px-2 font-mono-tech text-[10px] text-[#9BA6B8]">
+                        {t.codec ? t.codec.toUpperCase() : '—'}
+                      </td>
+                      <td className="py-2 px-2 font-mono-tech text-[#C5CDD9]">
+                        {t.bpm ? t.bpm.toFixed(1) : '—'}
+                      </td>
+                      <td className="py-2 px-2">
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-mono-tech font-bold text-[#0D0F13]"
+                          style={{ backgroundColor: getCamelotColor(t.camelot_code) }}
+                        >
+                          {t.camelot_code || '—'}
+                        </span>
+                      </td>
+                      <td className="py-2 px-2 font-mono-tech text-[11px] text-[#C5CDD9]">
+                        {t.car_audio_score != null ? t.car_audio_score : '—'}
+                      </td>
                       <td
                         className="py-2 px-2 text-right whitespace-nowrap"
                         onClick={(ev) => ev.stopPropagation()}
                       >
-                        <button
-                          type="button"
-                          onClick={() => void player.playTrack(t.id, { trackHint: t })}
-                          aria-label={`Reproduzir ${t.title}`}
-                          title="Reproduzir no Player Global"
-                          className="p-1 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 hover:bg-cyan-500/25 mr-1"
-                        >
-                          <Play className="w-3 h-3 fill-current" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void player.addToQueue([t.id])}
-                          aria-label={`Adicionar ${t.title} à fila`}
-                          title="Adicionar à fila"
-                          className="p-1 rounded bg-[#0B0D12] text-slate-300 border border-[#242C3D] hover:text-white"
-                        >
-                          <ListPlus className="w-3 h-3" />
-                        </button>
+                        <div className="inline-flex items-center gap-1">
+                          {player && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void player.playTrack(t.id, { trackHint: t })}
+                                aria-label={`Reproduzir ${t.title}`}
+                                title="Reproduzir no Player Global"
+                                className="p-1 rounded bg-[#22A8D8]/16 text-[#58C4EA] border border-[#22A8D8]/35 hover:bg-[#22A8D8]/25"
+                              >
+                                <Play className="w-3 h-3 fill-current" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void player.addToQueue([t.id])}
+                                aria-label={`Adicionar ${t.title} à fila`}
+                                title="Adicionar à fila"
+                                className="p-1 rounded bg-[#1C2028] text-[#C5CDD9] border border-[#282E3A] hover:text-[#EEF1F6]"
+                              >
+                                <ListPlus className="w-3 h-3" />
+                              </button>
+                            </>
+                          )}
+                          {onInspectInSpectrum && (
+                            <button
+                              type="button"
+                              onClick={() => onInspectInSpectrum(t.id)}
+                              aria-label={`Inspecionar ${t.title} no Spectrum`}
+                              title="Abrir no Spectrum Inspector"
+                              className="p-1 rounded bg-[#1C2028] text-[#9BA6B8] border border-[#282E3A] hover:text-[#58C4EA]"
+                            >
+                              <Activity className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
                       </td>
-                    )}
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
         </div>
 
         {/* Right Side: Beets Tag Editor & Enrichment Actions */}
         <div className="xl:col-span-5 studio-panel p-3 flex flex-col gap-3">
           {!selected ? (
-            <div className="text-xs text-slate-500 py-8 text-center">
-              Selecione uma faixa à esquerda para inspecionar e editar metadados.
-            </div>
+            <EmptyState
+              title="Nenhuma faixa selecionada"
+              description="Selecione uma faixa à esquerda para inspecionar e editar metadados."
+            />
           ) : (
             <>
-              <div className="flex items-center gap-3 pb-2 border-b border-[#1A202C]">
-                <img
-                  src={
-                    selected.hd_cover_url ||
-                    selected.cover_url ||
-                    'https://placehold.co/56x56/12161F/38BDF8?text=%E2%99%AB'
-                  }
+              <div className="flex items-center gap-3 pb-2.5 border-b border-[#242A36]">
+                <TrackArtwork
+                  src={selected.hd_cover_url || selected.cover_url}
                   alt={selected.title}
-                  className="w-14 h-14 rounded object-cover border border-[#242C3D]"
+                  size="lg"
                 />
                 <div className="min-w-0 flex-1">
-                  <div className="text-sm font-bold text-white truncate">{selected.title}</div>
-                  <div className="text-xs text-slate-400 truncate">{selected.artist}</div>
-                  <div className="text-[10px] font-mono-tech text-slate-500 truncate">
-                    MBID: {selected.musicbrainz_recording_id || '—'} • AcoustID: {selected.acoustid_id || '—'}
+                  <div className="text-sm font-semibold text-[#EEF1F6] truncate">
+                    {selected.title}
+                  </div>
+                  <div className="text-xs text-[#9BA6B8] truncate">{selected.artist}</div>
+                  <div className="text-[10px] font-mono-tech text-[#6E798C] truncate">
+                    MBID: {selected.musicbrainz_recording_id || '—'} • AcoustID:{' '}
+                    {selected.acoustid_id || '—'}
                   </div>
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  onClick={() => handleSingleAction('enrich')}
+              <div className="grid grid-cols-2 gap-1.5">
+                <Button
+                  variant="secondary"
+                  size="xs"
                   disabled={busy !== null}
-                  className="py-1.5 px-2 rounded text-[11px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 inline-flex items-center justify-center gap-1"
+                  onClick={() => void handleSingleAction('enrich')}
+                  leftIcon={<RefreshCw className="w-3.5 h-3.5 text-[#4ADE80]" />}
                 >
-                  <Sparkles className="w-3.5 h-3.5" /> MusicBrainz + LRCLIB
-                </button>
-                <button
-                  onClick={() => handleSingleAction('acoustid')}
+                  MusicBrainz + LRCLIB
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="xs"
                   disabled={busy !== null || !selected.local_path}
-                  className="py-1.5 px-2 rounded text-[11px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25 disabled:opacity-40 inline-flex items-center justify-center gap-1"
+                  onClick={() => void handleSingleAction('acoustid')}
+                  leftIcon={<Fingerprint className="w-3.5 h-3.5 text-[#FBBF24]" />}
                 >
-                  <Fingerprint className="w-3.5 h-3.5" /> Identificar AcoustID
-                </button>
-                <button
-                  onClick={() => handleSingleAction('tech')}
+                  Identificar AcoustID
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="xs"
                   disabled={busy !== null || !selected.local_path}
-                  className="py-1.5 px-2 rounded text-[11px] font-semibold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 hover:bg-cyan-500/25 disabled:opacity-40 inline-flex items-center justify-center gap-1"
+                  onClick={() => void handleSingleAction('tech')}
+                  leftIcon={<Gauge className="w-3.5 h-3.5 text-[#22A8D8]" />}
                 >
-                  <Gauge className="w-3.5 h-3.5" /> Analisar FFmpeg
-                </button>
-                <button
-                  onClick={() => handleSingleAction('musical')}
+                  Analisar FFmpeg
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="xs"
                   disabled={busy !== null || !selected.local_path}
-                  className="py-1.5 px-2 rounded text-[11px] font-semibold bg-purple-500/15 text-purple-300 border border-purple-500/30 hover:bg-purple-500/25 disabled:opacity-40 inline-flex items-center justify-center gap-1"
+                  onClick={() => void handleSingleAction('musical')}
+                  leftIcon={<Layers className="w-3.5 h-3.5 text-[#8B9CF4]" />}
                 >
-                  <Layers className="w-3.5 h-3.5" /> Analisar Librosa
-                </button>
-                <button
-                  onClick={() => handleSingleAction('quality')}
+                  Analisar Librosa
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="xs"
                   disabled={busy !== null}
-                  className="col-span-2 py-1.5 px-2 rounded text-[11px] font-semibold bg-sky-500/15 text-sky-300 border border-sky-500/30 hover:bg-sky-500/25 inline-flex items-center justify-center gap-1"
+                  onClick={() => void handleSingleAction('quality')}
+                  leftIcon={<ShieldCheck className="w-3.5 h-3.5 text-[#58C4EA]" />}
+                  className="col-span-2"
                 >
-                  <ShieldCheck className="w-3.5 h-3.5" /> Analisar Qualidade 2.1 (Proveniência + Fake Upscale + Car Score)
-                </button>
+                  Analisar Qualidade (Proveniência + Fake Upscale + Car Score)
+                </Button>
               </div>
 
               <div className="flex items-center gap-2">
                 <select
+                  aria-label="Selecionar faixa para comparação A/B"
                   value={compareTrackId}
                   onChange={(e) => setCompareTrackId(e.target.value)}
-                  className="flex-1 px-2 py-1 rounded bg-[#0B0D12] border border-[#1E2634] text-xs text-slate-300"
+                  className="studio-input flex-1 px-2 py-1 text-xs"
                 >
                   <option value="">Comparar A/B com outra faixa...</option>
                   {tracks
@@ -525,17 +768,19 @@ export const LibraryManagerView: React.FC<LibraryManagerViewProps> = ({
                       </option>
                     ))}
                 </select>
-                <button
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  disabled={!compareTrackId}
+                  leftIcon={<GitCompare className="w-3.5 h-3.5 text-[#22A8D8]" />}
                   onClick={async () => {
                     if (!compareTrackId) return;
                     const res = await apiClient.compareTracks(selected.id, Number(compareTrackId));
                     setAbCompare(res);
                   }}
-                  disabled={!compareTrackId}
-                  className="px-2.5 py-1 rounded text-[11px] font-mono-tech bg-[#0B0D12] border border-[#242C3D] text-cyan-300 disabled:opacity-40 inline-flex items-center gap-1"
                 >
-                  <GitCompare className="w-3.5 h-3.5" /> A/B
-                </button>
+                  A/B
+                </Button>
               </div>
 
               <div className="grid grid-cols-2 gap-2 text-xs">
@@ -549,29 +794,38 @@ export const LibraryManagerView: React.FC<LibraryManagerViewProps> = ({
                   { key: 'bpm', label: 'BPM', span: 1 },
                   { key: 'key', label: 'Clave / Key', span: 1 },
                 ].map((f) => (
-                  <label key={f.key} className={`flex flex-col gap-1 ${f.span === 2 ? 'col-span-2' : ''}`}>
-                    <span className="text-[10px] font-mono-tech text-slate-400 uppercase">{f.label}</span>
+                  <label
+                    key={f.key}
+                    className={`flex flex-col gap-1 ${f.span === 2 ? 'col-span-2' : ''}`}
+                  >
+                    <span className="text-[10px] font-mono-tech text-[#9BA6B8] uppercase">
+                      {f.label}
+                    </span>
                     <input
                       type="text"
                       value={form[f.key as keyof typeof form]}
                       onChange={(e) => setForm({ ...form, [f.key]: e.target.value })}
-                      className="px-2.5 py-1.5 rounded bg-[#0B0D12] border border-[#1E2634] text-white font-mono-tech text-xs focus:outline-none focus:border-cyan-500"
+                      className="studio-input px-2.5 py-1.5 font-mono-tech text-xs"
                     />
                   </label>
                 ))}
               </div>
 
-              <button
-                onClick={handleSaveMetadata}
+              <Button
+                variant="primary"
+                size="md"
+                onClick={() => void handleSaveMetadata()}
                 disabled={busy !== null}
-                className="w-full py-2 rounded font-semibold text-xs bg-cyan-500 text-[#0B0D12] hover:bg-cyan-400 inline-flex items-center justify-center gap-2"
+                leftIcon={<Save className="w-4 h-4" />}
+                className="w-full"
               >
-                <Save className="w-4 h-4" /> Salvar Alterações (Beets Tagging)
-              </button>
+                Salvar Alterações (Beets Tagging)
+              </Button>
             </>
           )}
         </div>
       </div>
+
       <AbComparisonModal data={abCompare} onClose={() => setAbCompare(null)} />
     </div>
   );

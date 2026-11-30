@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Compass } from 'lucide-react';
 import { apiClient } from './api/client';
 import { djAudioEngine } from './audio/djAudioEngine';
+import { AppHeader } from './components/AppHeader';
 import { GlobalPlayer } from './components/player/GlobalPlayer';
 import { Sidebar } from './components/Sidebar';
+import { Button } from './components/ui/Button';
 import { PlayerProvider } from './context/PlayerContext';
+import { useAppRouter } from './router/appRouter';
 import type {
-  AppView,
   DeckId,
   DeckState,
   OmniSearchResult,
@@ -40,33 +43,19 @@ const makeInitialDeck = (deck: DeckId): DeckState => ({
   trimGain: 1.0,
   hotCues: buildHotCuesFromSections(null, null),
   waveform: null,
+  waveformStatus: 'idle',
+  waveformError: null,
   rmsL: 0,
   rmsR: 0,
   peakL: 0,
   peakR: 0,
 });
 
-const VIEW_ROUTES: Record<string, AppView> = {
-  '/': 'dj-mode',
-  '/dj-mode': 'dj-mode',
-  '/audio-inspector': 'spectrum',
-  '/spectrum': 'spectrum',
-  '/quality-dashboard': 'quality-dashboard',
-  '/playlists': 'playlists',
-  '/download-studio': 'downloads',
-  '/downloads': 'downloads',
-  '/search': 'search',
-  '/discovery': 'search',
-  '/library': 'library',
-  '/metadata-editor': 'library',
-  '/settings': 'providers',
-};
-
 export function App() {
-  const [activeView, setActiveView] = useState<AppView>(() => VIEW_ROUTES[window.location.pathname] || 'dj-mode');
+  const { route, navigate } = useAppRouter();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [tracks, setTracks] = useState<UnifiedTrack[]>([]);
-  const [qualityFilter, setQualityFilter] = useState<string>('ALL');
   const [djPlaylistTracks, setDjPlaylistTracks] = useState<UnifiedTrack[] | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [wsLastEvent, setWsLastEvent] = useState<Record<string, unknown> | null>(null);
@@ -90,7 +79,7 @@ export function App() {
       const sec = await apiClient.getSecurityStatus();
       setSecurityStatus(sec);
     } catch {
-      // ignore if offline
+      // Ignore if offline
     }
   }, []);
 
@@ -113,7 +102,7 @@ export function App() {
     };
   }, []);
 
-  // Live WebSocket Telemetry for background batch jobs
+  // Live WebSocket telemetry for background batch jobs
   useEffect(() => {
     let ws: WebSocket | null = null;
     let retryTimer: number | undefined;
@@ -128,7 +117,7 @@ export function App() {
           setWsLastEvent(parsed);
           void refreshTracks();
         } catch {
-          // ignore malformed payload
+          // Ignore malformed payload
         }
       };
       ws.onclose = () => {
@@ -143,46 +132,6 @@ export function App() {
       ws?.close();
     };
   }, [refreshTracks]);
-
-  // 60 FPS Deck Telemetry & Meter Polling
-  useEffect(() => {
-    let raf = 0;
-    const tick = () => {
-      const telA = djAudioEngine.getDeckTelemetry('A');
-      const telB = djAudioEngine.getDeckTelemetry('B');
-      setDeckA((prev) =>
-        prev.audioUrl
-          ? {
-              ...prev,
-              currentTime: telA.currentTime,
-              duration: telA.duration || prev.duration,
-              isPlaying: telA.isPlaying,
-              rmsL: telA.rmsL,
-              rmsR: telA.rmsR,
-              peakL: telA.peakL,
-              peakR: telA.peakR,
-            }
-          : prev,
-      );
-      setDeckB((prev) =>
-        prev.audioUrl
-          ? {
-              ...prev,
-              currentTime: telB.currentTime,
-              duration: telB.duration || prev.duration,
-              isPlaying: telB.isPlaying,
-              rmsL: telB.rmsL,
-              rmsR: telB.rmsR,
-              peakL: telB.peakL,
-              peakR: telB.peakR,
-            }
-          : prev,
-      );
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, []);
 
   const updateDeck = (deck: DeckId, updater: (prev: DeckState) => DeckState) => {
     if (deck === 'A') setDeckA(updater);
@@ -211,6 +160,8 @@ export function App() {
       cuePoint: 0,
       hotCues,
       waveform: null,
+      waveformStatus: 'loading',
+      waveformError: null,
     }));
 
     if (autoPlay) {
@@ -226,8 +177,31 @@ export function App() {
     decodeAbortRef.current[deck] = controller;
 
     const wf = await djAudioEngine.decodeRgbWaveform(audioUrl, 480, controller.signal);
-    if (wf && !controller.signal.aborted) {
-      updateDeck(deck, (prev) => (prev.track?.id === track.id ? { ...prev, waveform: wf } : prev));
+    if (controller.signal.aborted) return;
+
+    if (wf) {
+      updateDeck(deck, (prev) =>
+        prev.track?.id === track.id
+          ? {
+              ...prev,
+              waveform: wf,
+              waveformStatus: 'ready',
+              waveformError: null,
+              duration: wf.duration || prev.duration,
+            }
+          : prev,
+      );
+    } else {
+      updateDeck(deck, (prev) =>
+        prev.track?.id === track.id
+          ? {
+              ...prev,
+              waveform: null,
+              waveformStatus: 'error',
+              waveformError: 'Waveform indisponível para esta origem (seek e beatgrid ativos)',
+            }
+          : prev,
+      );
     }
   };
 
@@ -246,7 +220,7 @@ export function App() {
       camelot_code: item.camelot_code,
     };
     await handleLoadTrack(deck, tempTrack, true);
-    setActiveView('dj-mode');
+    navigate('dj-mode');
   };
 
   const handleTogglePlay = async (deck: DeckId) => {
@@ -256,12 +230,13 @@ export function App() {
   const handleCue = (deck: DeckId) => {
     const cur = deck === 'A' ? deckA : deckB;
     if (!cur.audioUrl) return;
-    if (cur.isPlaying) {
+    const live = djAudioEngine.getDeckTelemetry(deck);
+    if (live.isPlaying) {
       djAudioEngine.pause(deck);
       djAudioEngine.seek(deck, cur.cuePoint);
     } else {
-      updateDeck(deck, (prev) => ({ ...prev, cuePoint: prev.currentTime }));
-      djAudioEngine.seek(deck, cur.currentTime);
+      updateDeck(deck, (prev) => ({ ...prev, cuePoint: live.currentTime }));
+      djAudioEngine.seek(deck, live.currentTime);
     }
   };
 
@@ -281,7 +256,6 @@ export function App() {
 
   const handleSeek = (deck: DeckId, sec: number) => {
     djAudioEngine.seek(deck, sec);
-    updateDeck(deck, (prev) => ({ ...prev, currentTime: sec }));
   };
 
   const handlePitchChange = (deck: DeckId, rate: number) => {
@@ -290,7 +264,10 @@ export function App() {
   };
 
   const handleTogglePitchRange = (deck: DeckId) => {
-    updateDeck(deck, (prev) => ({ ...prev, pitchRange: prev.pitchRange === 0.08 ? 0.16 : 0.08 }));
+    updateDeck(deck, (prev) => ({
+      ...prev,
+      pitchRange: prev.pitchRange === 0.08 ? 0.16 : 0.08,
+    }));
   };
 
   const handleToggleKeyLock = (deck: DeckId) => {
@@ -318,9 +295,10 @@ export function App() {
     const cue = cur.hotCues[idx];
     if (!cue) return;
     if (shiftKey || cue.timeSec === null) {
+      const liveTime = djAudioEngine.getDeckTelemetry(deck).currentTime;
       updateDeck(deck, (prev) => {
         const nextCues = [...prev.hotCues];
-        nextCues[idx] = { ...nextCues[idx], timeSec: Number(prev.currentTime.toFixed(2)) };
+        nextCues[idx] = { ...nextCues[idx], timeSec: Number(liveTime.toFixed(2)) };
         return { ...prev, hotCues: nextCues };
       });
     } else {
@@ -333,101 +311,139 @@ export function App() {
     djAudioEngine.setCrossfader(pos);
   };
 
+  const activeView = route.view;
+  const qualityFilter = route.params.filter || 'ALL';
+  const parsedTrackParam = route.params.track ? Number(route.params.track) : null;
+  const spectrumTrackId =
+    parsedTrackParam !== null && Number.isFinite(parsedTrackParam) ? parsedTrackParam : null;
+
   return (
     <PlayerProvider tracks={tracks} authEpoch={securityStatus?.admin_authenticated ? 1 : 0}>
-      <div className="min-h-screen flex bg-[#0B0D12] text-slate-200">
-        <Sidebar
-          activeView={activeView}
-          onNavigate={setActiveView}
-          collapsed={sidebarCollapsed}
-          onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
-          wsConnected={wsConnected}
-          deckA={deckA}
-          deckB={deckB}
-          securityStatus={securityStatus}
-          onSecurityRefresh={refreshSecurityStatus}
-        />
+      <div className="h-screen flex flex-col overflow-hidden bg-[#111317] text-[#EEF1F6]">
+        <div className="flex-1 flex min-h-0 overflow-hidden">
+          <Sidebar
+            activeView={activeView}
+            onNavigate={(view) => navigate(view)}
+            collapsed={sidebarCollapsed}
+            onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+            mobileOpen={mobileNavOpen}
+            onCloseMobile={() => setMobileNavOpen(false)}
+            wsConnected={wsConnected}
+            deckA={deckA}
+            deckB={deckB}
+            securityStatus={securityStatus}
+            onSecurityRefresh={refreshSecurityStatus}
+          />
 
-        <main className="flex-1 min-w-0 p-3 md:p-4 pb-24 overflow-y-auto">
-          {activeView === 'dj-mode' && (
-            <DjModeProView
-              tracks={tracks}
-              playlistFilterTracks={djPlaylistTracks}
-              onClearPlaylistFilter={() => setDjPlaylistTracks(null)}
-              deckA={deckA}
-              deckB={deckB}
-              crossfader={crossfader}
-              onLoadTrack={handleLoadTrack}
-              onTogglePlay={handleTogglePlay}
-              onCue={handleCue}
-              onSync={handleSync}
-              onSeek={handleSeek}
-              onPitchChange={handlePitchChange}
-              onTogglePitchRange={handleTogglePitchRange}
-              onToggleKeyLock={handleToggleKeyLock}
-              onEqChange={handleEqChange}
-              onFilterChange={handleFilterChange}
-              onHotCueClick={handleHotCueClick}
-              onCrossfaderChange={handleCrossfaderChange}
-              onRefreshTracks={refreshTracks}
+          <div className="flex-1 flex flex-col min-w-0 min-h-0">
+            <AppHeader
+              activeView={activeView}
+              trackCount={tracks.length}
+              wsConnected={wsConnected}
+              onOpenMobileNav={() => setMobileNavOpen(true)}
             />
-          )}
 
-          {activeView === 'spectrum' && (
-            <SpectrumInspectorView
-              tracks={tracks}
-              deckA={deckA}
-              deckB={deckB}
-              onRefreshTracks={refreshTracks}
-            />
-          )}
+            <main className="flex-1 min-h-0 overflow-y-auto p-3.5 md:p-5">
+              {route.unknownPath && (
+                <div className="mb-4 studio-panel p-3.5 border-[#F59E0B]/35 bg-[#F59E0B]/8 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-xs text-[#FCD34D]">
+                    <Compass className="w-4 h-4 shrink-0 text-[#F59E0B]" />
+                    <span>
+                      Rota <code className="font-mono-tech text-[#EEF1F6]">{route.unknownPath}</code>{' '}
+                      não encontrada. Exibindo a Biblioteca principal.
+                    </span>
+                  </div>
+                  <Button variant="secondary" size="xs" onClick={() => navigate('library', { replace: true })}>
+                    Ir para /library
+                  </Button>
+                </div>
+              )}
 
-          {activeView === 'quality-dashboard' && (
-            <QualityDashboardView
-              onNavigateToFilteredLibrary={(filterKey) => {
-                setQualityFilter(filterKey);
-                setActiveView('library');
-              }}
-            />
-          )}
+              {activeView === 'dj-mode' && (
+                <DjModeProView
+                  tracks={tracks}
+                  playlistFilterTracks={djPlaylistTracks}
+                  onClearPlaylistFilter={() => setDjPlaylistTracks(null)}
+                  deckA={deckA}
+                  deckB={deckB}
+                  crossfader={crossfader}
+                  onLoadTrack={handleLoadTrack}
+                  onTogglePlay={handleTogglePlay}
+                  onCue={handleCue}
+                  onSync={handleSync}
+                  onSeek={handleSeek}
+                  onPitchChange={handlePitchChange}
+                  onTogglePitchRange={handleTogglePitchRange}
+                  onToggleKeyLock={handleToggleKeyLock}
+                  onEqChange={handleEqChange}
+                  onFilterChange={handleFilterChange}
+                  onHotCueClick={handleHotCueClick}
+                  onCrossfaderChange={handleCrossfaderChange}
+                  onRefreshTracks={refreshTracks}
+                />
+              )}
 
-          {activeView === 'playlists' && (
-            <PlaylistsStudioView
-              tracks={tracks}
-              onOpenPlaylistInDj={(plTracks) => {
-                setDjPlaylistTracks(plTracks);
-                setActiveView('dj-mode');
-              }}
-            />
-          )}
+              {activeView === 'spectrum' && (
+                <SpectrumInspectorView
+                  tracks={tracks}
+                  deckA={deckA}
+                  deckB={deckB}
+                  initialTrackId={spectrumTrackId}
+                  onRefreshTracks={refreshTracks}
+                />
+              )}
 
-          {activeView === 'downloads' && (
-            <DownloadStudioView
-              tracks={tracks}
-              wsLastEvent={wsLastEvent}
-              onRefreshTracks={refreshTracks}
-            />
-          )}
+              {activeView === 'quality-dashboard' && (
+                <QualityDashboardView
+                  onNavigateToFilteredLibrary={(filterKey) => {
+                    navigate('library', { params: { filter: filterKey } });
+                  }}
+                />
+              )}
 
-          {activeView === 'search' && (
-            <OmniSearchView
-              onLoadPreviewToDeck={handleLoadPreviewToDeck}
-              onTrackImported={refreshTracks}
-            />
-          )}
+              {activeView === 'playlists' && (
+                <PlaylistsStudioView
+                  tracks={tracks}
+                  onOpenPlaylistInDj={(plTracks) => {
+                    setDjPlaylistTracks(plTracks);
+                    navigate('dj-mode');
+                  }}
+                />
+              )}
 
-          {activeView === 'library' && (
-            <LibraryManagerView
-              tracks={tracks}
-              wsLastEvent={wsLastEvent}
-              qualityFilter={qualityFilter}
-              onClearQualityFilter={() => setQualityFilter('ALL')}
-              onRefreshTracks={refreshTracks}
-            />
-          )}
+              {activeView === 'downloads' && (
+                <DownloadStudioView
+                  tracks={tracks}
+                  wsLastEvent={wsLastEvent}
+                  onRefreshTracks={refreshTracks}
+                />
+              )}
 
-          {activeView === 'providers' && <ProvidersStatusView tracks={tracks} />}
-        </main>
+              {activeView === 'search' && (
+                <OmniSearchView
+                  onLoadPreviewToDeck={handleLoadPreviewToDeck}
+                  onTrackImported={refreshTracks}
+                />
+              )}
+
+              {activeView === 'library' && (
+                <LibraryManagerView
+                  tracks={tracks}
+                  wsLastEvent={wsLastEvent}
+                  qualityFilter={qualityFilter}
+                  onClearQualityFilter={() => navigate('library', { replace: true })}
+                  onInspectInSpectrum={(trackId) => navigate('spectrum', { params: { track: trackId } })}
+                  onRefreshTracks={refreshTracks}
+                />
+              )}
+
+              {activeView === 'providers' && (
+                <ProvidersStatusView tracks={tracks} securityStatus={securityStatus} />
+              )}
+            </main>
+          </div>
+        </div>
+
         <GlobalPlayer />
       </div>
     </PlayerProvider>
