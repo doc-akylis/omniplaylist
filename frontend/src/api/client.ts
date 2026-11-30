@@ -35,6 +35,7 @@ function readCookie(name: string): string | null {
 }
 
 let inMemoryAdminToken: string | null = null;
+let inMemoryCsrfToken: string | null = null;
 
 export function setInMemoryAdminToken(token: string | null): void {
   inMemoryAdminToken = token && token.trim() ? token.trim() : null;
@@ -51,7 +52,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     headers['X-Admin-Token'] = inMemoryAdminToken;
   }
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
-    const csrf = readCookie('omni_csrf_token');
+    const csrf = readCookie('omni_csrf_token') || inMemoryCsrfToken;
     if (csrf && !headers['X-CSRF-Token']) {
       headers['X-CSRF-Token'] = csrf;
     }
@@ -428,16 +429,27 @@ export const apiClient = {
     ),
 
   // ============ Security, Session Auth & Backups (v2.2 Hardening) ============
-  getSecurityStatus: () => requestJson<SecurityStatusResponse>('/api/system/security'),
+  getSecurityStatus: () =>
+    requestJson<SecurityStatusResponse>('/api/system/security', { cache: 'no-store' }),
 
-  createAdminSession: (token: string) =>
-    requestJson<{ authenticated: boolean; exposure_mode: string; csrf_token: string }>(
+  createAdminSession: async (token: string) => {
+    inMemoryAdminToken = null;
+    const res = await requestJson<{ authenticated: boolean; exposure_mode: string; csrf_token: string }>(
       '/api/auth/session',
       { method: 'POST', body: JSON.stringify({ token }) },
-    ),
+    );
+    inMemoryCsrfToken = res.csrf_token || null;
+    return res;
+  },
 
-  logoutAdminSession: () =>
-    requestJson<{ authenticated: boolean }>('/api/auth/logout', { method: 'POST' }),
+  logoutAdminSession: async () => {
+    try {
+      return await requestJson<{ authenticated: boolean }>('/api/auth/logout', { method: 'POST' });
+    } finally {
+      inMemoryAdminToken = null;
+      inMemoryCsrfToken = null;
+    }
+  },
 
   listAdminBackups: () =>
     requestJson<{ total: number; backups: BackupRecordItem[] }>('/api/admin/backups'),

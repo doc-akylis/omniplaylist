@@ -365,26 +365,42 @@ class AdminTokenManager:
     def __init__(self, settings: Settings | None = None):
         self.settings = settings or get_settings()
 
-    def get_or_create_token(self) -> str:
-        """Return configured ADMIN_TOKEN or load/auto-generate local token file atomically."""
+    def ensure_token(self) -> tuple[str, bool, str, str]:
+        """Load configured ADMIN_TOKEN or load/create ADMIN_TOKEN_FILE once without overwriting credentials."""
         env_tok = (self.settings.ADMIN_TOKEN or "").strip()
         if env_tok:
-            return env_tok
+            return env_tok, False, "env", "ENV(ADMIN_TOKEN)"
 
-        token_file = Path(self.settings.ADMIN_TOKEN_FILE)
+        token_file = self.settings.resolved_admin_token_file()
         with _TOKEN_LOCK:
             if token_file.exists():
-                existing = token_file.read_text(encoding="utf-8").strip()
-                if len(existing) >= 16:
-                    return existing
+                existing = token_file.read_text(encoding="utf-8-sig").strip()
+                if existing:
+                    return existing, False, "local_file", str(token_file)
             new_token = secrets.token_urlsafe(32)
             _atomic_write_secret_file(token_file, new_token)
             logger.info("Generated local admin token file at %s", token_file)
-            return new_token
+            return new_token, True, "local_file", str(token_file)
+
+    def get_or_create_token(self) -> str:
+        """Return configured ADMIN_TOKEN or load/auto-generate local token file atomically."""
+        return self.ensure_token()[0]
+
+    def has_usable_token(self) -> bool:
+        """Return True if an env or non-empty local admin token already exists without generating one."""
+        if (self.settings.ADMIN_TOKEN or "").strip():
+            return True
+        token_file = self.settings.resolved_admin_token_file()
+        try:
+            if token_file.exists():
+                return bool(token_file.read_text(encoding="utf-8-sig").strip())
+        except OSError:
+            return False
+        return False
 
     def rotate_token(self) -> str:
         """Generate and persist a brand-new admin token in ADMIN_TOKEN_FILE."""
-        token_file = Path(self.settings.ADMIN_TOKEN_FILE)
+        token_file = self.settings.resolved_admin_token_file()
         with _TOKEN_LOCK:
             new_token = secrets.token_urlsafe(32)
             _atomic_write_secret_file(token_file, new_token)
@@ -601,26 +617,47 @@ async def verify_websocket_access(websocket: WebSocket) -> bool:
 
 def _cli(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="OmniPlaylist Admin Token Utility")
-    parser.add_argument("action", choices=["show-status", "rotate-token"])
+    parser.add_argument("action", choices=["bootstrap", "show-status", "rotate-token"])
     parser.add_argument(
         "--reveal",
         action="store_true",
-        help="Explicitly print the local token to stdout for local recovery.",
+        help="Explicitly print the local token to stdout for local recovery (ignored on bootstrap).",
     )
     args = parser.parse_args(argv)
     mgr = get_token_manager()
     settings = get_settings()
+    reveal_cmd = (
+        r".\.venv\Scripts\python.exe -m app.core.auth show-status --reveal"
+        if os.name == "nt"
+        else "python -m app.core.auth show-status --reveal"
+    )
+    if args.action == "bootstrap":
+        _, created, source_kind, source_label = mgr.ensure_token()
+        if created:
+            print(f"Admin token bootstrap: created new local token at {source_label}")
+            print(f"First access command: {reveal_cmd}")
+        else:
+            print(f"Admin token bootstrap: existing credential preserved ({source_kind}: {source_label})")
+            print(f"Reveal command: {reveal_cmd}")
+        return 0
     if args.action == "rotate-token":
         tok = mgr.rotate_token()
-        print(f"Admin token rotated at: {settings.ADMIN_TOKEN_FILE}")
+        token_file = settings.resolved_admin_token_file()
+        print(f"Admin token rotated at: {token_file}")
+        if (settings.ADMIN_TOKEN or "").strip():
+            print(
+                "Warning: ADMIN_TOKEN is configured in env/.env and takes precedence over "
+                f"{token_file}; existing env/.env credential was not overwritten."
+            )
         if args.reveal:
             print(f"New token: {tok}")
         return 0
-    tok = mgr.get_or_create_token()
-    source = "ENV(ADMIN_TOKEN)" if settings.ADMIN_TOKEN.strip() else str(settings.ADMIN_TOKEN_FILE)
-    print(f"Exposure mode: {settings.exposure_mode()} | Token source: {source} | Length: {len(tok)}")
+    tok, _, _source_kind, source_label = mgr.ensure_token()
+    print(f"Exposure mode: {settings.exposure_mode()} | Token source: {source_label} | Length: {len(tok)}")
     if args.reveal:
         print(f"Token: {tok}")
+    else:
+        print(f"To reveal token locally: {reveal_cmd}")
     return 0
 
 

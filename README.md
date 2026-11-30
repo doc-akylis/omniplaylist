@@ -56,9 +56,11 @@ Acesse no navegador: **`http://127.0.0.1:8000`**
 ## Segurança Local, Autenticação Admin, Backups e CI (Hardening 2.2)
 
 - **Política de Exposição:** O servidor faz bind padrão em `127.0.0.1` (`LOCAL_ONLY`). Exposição em rede local exige explicitamente `ALLOW_LAN=true` no `.env`. `DEBUG` é `false` por padrão.
-- **Token Administrativo & CSRF:** Operações mutáveis, credenciais e backups exigem cabeçalho `X-Admin-Token` ou sessão HttpOnly (`/api/auth/session` + `X-CSRF-Token` double-submit + proteção de origem). Para inspecionar ou rotacionar o token local:
+- **Token Administrativo & CSRF:** Operações mutáveis, credenciais e backups exigem cabeçalho `X-Admin-Token` ou sessão HttpOnly (`/api/auth/session` + `X-CSRF-Token` double-submit + proteção de origem). Para inicializar, inspecionar, obter o primeiro token ou rotacionar o token local:
   ```powershell
+  .venv\Scripts\python.exe -m app.core.auth bootstrap
   .venv\Scripts\python.exe -m app.core.auth show-status
+  .venv\Scripts\python.exe -m app.core.auth show-status --reveal
   .venv\Scripts\python.exe -m app.core.auth rotate-token --reveal
   ```
 - **Credenciais e Backups Seguros:** `POST /api/sources/credentials` e `/api/settings/providers` validam whitelist de chaves e gravam `.env` atomicamente com lock e mascaramento em logs. Backups (`BackupEngine` / `/api/admin/backups`) usam snapshot online SQLite com manifesto SHA-256, excluem explicitamente `.env`/tokens/cookies e criam snapshot pré-restauração com rollback automático.

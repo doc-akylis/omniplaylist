@@ -31,12 +31,15 @@ async def lifespan(app: FastAPI):
     validate_schema(engine)
     with Session(engine) as session:
         download_studio.recover_interrupted_jobs(session)
-    settings.DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    cfg = get_settings()
+    cfg.DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
     # Ensure local admin token exists on startup (without logging plaintext secret)
-    get_token_manager().get_or_create_token()
+    _, created, source_kind, _ = get_token_manager().ensure_token()
+    token_state = "created" if created else "ready"
     print(
-        f"[OmniPlaylist {APP_VERSION}] bind={settings.effective_bind_host()}:{settings.PORT} "
-        f"exposure={settings.exposure_mode()} debug={settings.DEBUG}"
+        f"[OmniPlaylist {APP_VERSION}] bind={cfg.effective_bind_host()}:{cfg.PORT} "
+        f"exposure={cfg.exposure_mode()} debug={cfg.DEBUG} "
+        f"admin_auth={source_kind}({token_state})"
     )
     playback_engine = get_playback_engine()
     playback_engine.start_periodic_cleanup()

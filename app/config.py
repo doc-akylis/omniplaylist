@@ -8,13 +8,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from app import APP_VERSION
 
 logger = logging.getLogger("omniplaylist.config")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 class Settings(BaseSettings):
     """Application configuration loaded from environment and .env file."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(PROJECT_ROOT / ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -90,6 +91,17 @@ class Settings(BaseSettings):
                 if resolved not in dirs:
                     dirs.append(resolved)
         return dirs
+
+    def resolved_env_file(self) -> Path:
+        """Return canonical path to the project .env file anchored at PROJECT_ROOT."""
+        return (PROJECT_ROOT / ".env").resolve()
+
+    def resolved_admin_token_file(self) -> Path:
+        """Return canonical path to ADMIN_TOKEN_FILE, anchoring relative paths at PROJECT_ROOT."""
+        candidate = Path(self.ADMIN_TOKEN_FILE)
+        if candidate.is_absolute():
+            return candidate
+        return (PROJECT_ROOT / candidate).resolve()
 
     def trusted_proxy_networks(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         """Parse explicit TRUSTED_PROXIES (comma-separated IPs/CIDRs); empty disables forwarded headers."""

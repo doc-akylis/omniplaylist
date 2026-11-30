@@ -113,9 +113,11 @@ class AdminSessionRequest(BaseModel):
 
 
 @router.get("/system/security")
-def get_security_status(request: Request):
+def get_security_status(request: Request, response: Response):
     """Report server bind mode, exposure mode, auth state, and recovery instructions without secrets."""
+    response.headers["Cache-Control"] = "no-store"
     cfg = get_settings()
+    mgr = get_token_manager()
     return {
         "version": APP_VERSION,
         "app_env": cfg.APP_ENV,
@@ -124,10 +126,12 @@ def get_security_status(request: Request):
         "allow_lan": cfg.ALLOW_LAN,
         "exposure_mode": cfg.exposure_mode(),
         "admin_authenticated": is_request_admin_authenticated(request),
+        "admin_token_ready": mgr.has_usable_token(),
         "admin_token_configured_via": "env" if bool((cfg.ADMIN_TOKEN or "").strip()) else "local_file",
         "admin_token_file": str(cfg.ADMIN_TOKEN_FILE),
         "allowed_media_dirs": [str(p) for p in cfg.authorized_media_dirs()],
         "schema_version": get_schema_version(),
+        "first_access_command": ".venv\\Scripts\\python.exe -m app.core.auth show-status --reveal",
         "recovery_command": "python -m app.core.auth rotate-token --reveal",
     }
 
@@ -183,9 +187,27 @@ def logout_admin_session(request: Request, response: Response):
     client_host = request.client.host if request.client else None
     if not is_same_origin(request.headers, request_scheme=request.url.scheme, client_host=client_host):
         raise HTTPException(status_code=403, detail="Origem não permitida para logout.")
+    effective_target = resolve_effective_target_origin(
+        request.headers,
+        request_scheme=request.url.scheme,
+        client_host=client_host,
+    )
+    is_https = (effective_target[0] == "https") if effective_target else (request.url.scheme == "https")
     cookie_val = request.cookies.get(ADMIN_SESSION_COOKIE)
-    response.delete_cookie(key=ADMIN_SESSION_COOKIE, path="/")
-    response.delete_cookie(key=CSRF_COOKIE, path="/")
+    response.delete_cookie(
+        key=ADMIN_SESSION_COOKIE,
+        path="/",
+        samesite="strict",
+        secure=is_https,
+        httponly=True,
+    )
+    response.delete_cookie(
+        key=CSRF_COOKIE,
+        path="/",
+        samesite="strict",
+        secure=is_https,
+        httponly=False,
+    )
     try:
         get_token_manager().revoke_session_cookie(cookie_val)
     except sqlite3.Error as exc:
@@ -194,8 +216,20 @@ def logout_admin_session(request: Request, response: Response):
             status_code=503,
             content={"authenticated": False, "detail": "Falha ao persistir revogação de sessão no banco."},
         )
-        err_resp.delete_cookie(key=ADMIN_SESSION_COOKIE, path="/")
-        err_resp.delete_cookie(key=CSRF_COOKIE, path="/")
+        err_resp.delete_cookie(
+            key=ADMIN_SESSION_COOKIE,
+            path="/",
+            samesite="strict",
+            secure=is_https,
+            httponly=True,
+        )
+        err_resp.delete_cookie(
+            key=CSRF_COOKIE,
+            path="/",
+            samesite="strict",
+            secure=is_https,
+            httponly=False,
+        )
         return err_resp
     return {"authenticated": False}
 
@@ -1352,13 +1386,14 @@ def update_track_metadata(track_id: int, payload: TrackUpdateRequest, session: S
 @router.post("/settings/providers", dependencies=[Depends(require_admin)])
 def save_provider_settings(payload: ProviderSettingsRequest):
     """Validate and atomically persist optional API keys to .env without returning secrets."""
+    cfg = get_settings()
     updates = {
         "LISTENBRAINZ_TOKEN": payload.LISTENBRAINZ_TOKEN,
         "LASTFM_API_KEY": payload.LASTFM_API_KEY,
         "ACOUSTID_API_KEY": payload.ACOUSTID_API_KEY,
     }
     try:
-        updated_keys = persist_env_credentials(Path(".env"), updates)
+        updated_keys = persist_env_credentials(cfg.resolved_env_file(), updates)
     except CredentialValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

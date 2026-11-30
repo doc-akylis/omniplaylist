@@ -29,7 +29,7 @@ interface SidebarProps {
   deckA: DeckState;
   deckB: DeckState;
   securityStatus?: SecurityStatusResponse | null;
-  onSecurityRefresh?: () => void;
+  onSecurityRefresh?: () => Promise<void> | void;
 }
 
 const NAV_ITEMS: Array<{ id: AppView; label: string; sub: string; icon: React.FC<{ className?: string }> }> = [
@@ -61,27 +61,42 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!tokenInput.trim()) return;
+    const trimmed = tokenInput.trim();
+    if (!trimmed) {
+      setAuthError('Informe o token administrativo.');
+      return;
+    }
     setAuthBusy(true);
     setAuthError(null);
     try {
-      await apiClient.createAdminSession(tokenInput.trim());
+      await apiClient.createAdminSession(trimmed);
       setTokenInput('');
       setShowAuthBox(false);
-      onSecurityRefresh?.();
+      await onSecurityRefresh?.();
     } catch (err) {
-      setAuthError((err as Error).message.includes('401') ? 'Token inválido' : 'Falha auth');
+      const msg = (err as Error).message || '';
+      if (msg.includes('401')) {
+        setAuthError('Token inválido');
+      } else if (msg.includes('403')) {
+        setAuthError('Origem bloqueada (acesse pelo endereço local do servidor)');
+      } else {
+        setAuthError('Falha na autenticação');
+      }
     } finally {
       setAuthBusy(false);
     }
   };
 
   const handleLogout = async () => {
+    setAuthBusy(true);
+    setAuthError(null);
     try {
       await apiClient.logoutAdminSession();
-      onSecurityRefresh?.();
+      await onSecurityRefresh?.();
     } catch {
-      // ignore
+      setAuthError('Falha ao encerrar sessão');
+    } finally {
+      setAuthBusy(false);
     }
   };
 
@@ -179,6 +194,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {isAuthed ? (
                 <button
                   onClick={handleLogout}
+                  disabled={authBusy}
                   className="inline-flex items-center gap-1 text-emerald-400 hover:text-rose-300 transition-colors"
                   title="Sessão Admin ativa — clique para sair"
                 >
@@ -186,7 +202,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 </button>
               ) : (
                 <button
-                  onClick={() => setShowAuthBox((v) => !v)}
+                  onClick={() => {
+                    setAuthError(null);
+                    setShowAuthBox((v) => !v);
+                  }}
                   className="inline-flex items-center gap-1 text-amber-300 hover:text-cyan-300 transition-colors"
                   title="Desbloquear sessão administrativa local"
                 >
@@ -194,13 +213,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 </button>
               )}
             </div>
+            {authError && isAuthed && <div className="text-[9px] text-rose-400">{authError}</div>}
             {showAuthBox && !isAuthed && (
-              <form onSubmit={handleLogin} className="space-y-1 pt-1 border-t border-[#1A202C]">
+              <form onSubmit={handleLogin} className="space-y-1.5 pt-1 border-t border-[#1A202C]">
                 <input
                   type="password"
                   value={tokenInput}
                   onChange={(e) => setTokenInput(e.target.value)}
-                  placeholder="X-Admin-Token"
+                  placeholder="Cole o token administrativo"
                   className="w-full px-1.5 py-1 rounded bg-[#12161F] border border-[#242C3D] text-[10px] text-white"
                 />
                 {authError && <div className="text-[9px] text-rose-400">{authError}</div>}
@@ -211,9 +231,43 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 >
                   <KeyRound className="w-2.5 h-2.5" /> {authBusy ? '...' : 'Autenticar'}
                 </button>
+                <div className="rounded bg-[#080A0F] border border-[#1E2634] p-1.5 text-[9px] text-slate-400 space-y-1">
+                  <div>
+                    {securityStatus.admin_token_configured_via === 'env'
+                      ? 'Origem: ADMIN_TOKEN (.env / ambiente)'
+                      : `Origem: ${securityStatus.admin_token_file}`}
+                  </div>
+                  <div className="text-slate-300 break-all select-all">
+                    {securityStatus.first_access_command ||
+                      '.venv\\Scripts\\python.exe -m app.core.auth show-status --reveal'}
+                  </div>
+                </div>
               </form>
             )}
           </div>
+        )}
+
+        {collapsed && securityStatus && (
+          <button
+            onClick={() => {
+              if (isAuthed) {
+                void handleLogout();
+              } else {
+                onToggleCollapse();
+                setAuthError(null);
+                setShowAuthBox(true);
+              }
+            }}
+            disabled={authBusy}
+            className={`mx-auto p-1.5 rounded border transition-colors ${
+              isAuthed
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400 hover:text-rose-300'
+                : 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:text-cyan-300'
+            }`}
+            title={isAuthed ? 'Sessão Admin ativa — clique para sair' : 'Entrar como Admin'}
+          >
+            {isAuthed ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+          </button>
         )}
 
         <div className="flex items-center justify-center gap-2 py-1 text-[10px] font-mono-tech">

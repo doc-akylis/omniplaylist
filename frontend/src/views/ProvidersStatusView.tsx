@@ -16,6 +16,7 @@ export const ProvidersStatusView: React.FC<ProvidersStatusViewProps> = ({ tracks
   });
   const [saving, setSaving] = useState(false);
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
+  const [saveIsError, setSaveIsError] = useState(false);
   const [discovery, setDiscovery] = useState<{
     lastfm_similar: Array<{ title: string; artist: string; match: number }>;
     tags: string[];
@@ -60,12 +61,22 @@ export const ProvidersStatusView: React.FC<ProvidersStatusViewProps> = ({ tracks
     e.preventDefault();
     setSaving(true);
     setSaveMsg(null);
+    setSaveIsError(false);
     try {
       const res = await apiClient.saveProviderSettings(keys);
       setHealth(res.health);
+      setSaveIsError(false);
       setSaveMsg('Chaves salvas em .env e provedores recarregados.');
     } catch (err) {
-      setSaveMsg(`Erro ao salvar: ${(err as Error).message}`);
+      const msg = (err as Error).message || '';
+      setSaveIsError(true);
+      if (msg.includes('HTTP 401')) {
+        setSaveMsg(
+          'Autenticação administrativa necessária (HTTP 401). Clique em "ENTRAR" na barra lateral e informe o token local.',
+        );
+      } else {
+        setSaveMsg(`Erro ao salvar: ${msg}`);
+      }
     } finally {
       setSaving(false);
     }
@@ -165,7 +176,13 @@ export const ProvidersStatusView: React.FC<ProvidersStatusViewProps> = ({ tracks
           </div>
 
           {saveMsg && (
-            <div className="text-xs bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 rounded px-3 py-1.5">
+            <div
+              className={`text-xs rounded px-3 py-1.5 border ${
+                saveIsError
+                  ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                  : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+              }`}
+            >
               {saveMsg}
             </div>
           )}

@@ -553,10 +553,12 @@ export interface SecurityStatusResponse {
   allow_lan: boolean;
   exposure_mode: 'LOCAL_ONLY' | 'LAN_EXPOSED' | string;
   admin_authenticated: boolean;
+  admin_token_ready?: boolean;
   admin_token_configured_via: 'env' | 'local_file' | string;
   admin_token_file: string;
   allowed_media_dirs: string[];
   schema_version: number;
+  first_access_command?: string;
   recovery_command: string;
 }
 
