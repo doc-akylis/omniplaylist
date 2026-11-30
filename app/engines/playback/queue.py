@@ -445,4 +445,3 @@ class PlaybackQueue:
                 "repeat_mode": self._repeat_mode.value,
                 "source_playlist_id": self._source_playlist_id,
             }
-

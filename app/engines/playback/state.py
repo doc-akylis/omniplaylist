@@ -183,4 +183,3 @@ class PlaybackStateMachine:
             if limit <= 0:
                 return []
             return list(self._history)[-limit:]
-
