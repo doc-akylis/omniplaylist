@@ -203,6 +203,22 @@ class PlaybackEventEmitter:
         with self._lock:
             self._history.clear()
 
+    def prune_stale_events(self, *, max_age_seconds: float = 3600.0, now: datetime | None = None) -> int:
+        """Remove buffered events older than max_age_seconds while preserving ring-buffer maxlen."""
+        ref_now = now or datetime.now(UTC)
+        with self._lock:
+            before = len(self._history)
+            kept: list[PlaybackEvent] = []
+            for ev in self._history:
+                ts = ev.timestamp if ev.timestamp.tzinfo is not None else ev.timestamp.replace(tzinfo=UTC)
+                if (ref_now - ts).total_seconds() < max_age_seconds:
+                    kept.append(ev)
+            pruned = before - len(kept)
+            if pruned > 0:
+                maxlen = self._history.maxlen
+                self._history = deque(kept, maxlen=maxlen)
+            return pruned
+
 
 class PlaybackMetrics:
     """Thread-safe lightweight in-memory counters for playback operations and failure categories."""

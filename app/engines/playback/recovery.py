@@ -348,8 +348,11 @@ class ProviderCircuitBreaker:
 
     def get_stats(self, provider_id: str) -> dict[str, Any]:
         with self._lock:
-            entry = self._entry(provider_id)
-            self._refresh_cooldown_unlocked(entry)
+            entry = self._states.get(provider_id)
+            if entry is None:
+                entry = self._entry(provider_id)
+            else:
+                self._refresh_cooldown_unlocked(entry)
             return {
                 "provider_id": provider_id,
                 "state": str(entry["state"].value),
@@ -367,6 +370,22 @@ class ProviderCircuitBreaker:
         with self._lock:
             pids = list(self._states.keys())
         return {pid: self.get_stats(pid) for pid in pids}
+
+    def cleanup_stale_providers(self, *, idle_ttl_seconds: float = 3600.0) -> int:
+        """Prune idle CLOSED provider entries older than idle_ttl_seconds without touching active/open circuits."""
+        now = self._clock()
+        pruned = 0
+        with self._lock:
+            for pid, entry in list(self._states.items()):
+                if (
+                    entry["state"] == CircuitState.CLOSED
+                    and entry["consecutive_failures"] == 0
+                    and not entry["half_open_probe_in_flight"]
+                    and (now - float(entry.get("last_touched_at", 0.0))) >= idle_ttl_seconds
+                ):
+                    self._states.pop(pid, None)
+                    pruned += 1
+        return pruned
 
     def reset(self, provider_id: str | None = None) -> None:
         with self._lock:

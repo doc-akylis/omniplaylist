@@ -376,14 +376,18 @@ class PlaybackSessionManager:
         idle_ttl_seconds: float = 1800.0,
         closed_ttl_seconds: float = 3600.0,
         now: datetime | None = None,
+        protected_actors: set[str] | frozenset[str] | None = None,
     ) -> dict[str, int]:
         """Expire idle active sessions and purge aged closed sessions atomically."""
         ref_now = now or datetime.now(UTC)
+        protected = protected_actors or frozenset()
         expired_active = 0
         purged_closed = 0
         with self._lock:
             for sid, sess in list(self._sessions.items()):
                 if sess.active:
+                    if sess.actor in protected:
+                        continue
                     idle_age = (ref_now - sess.last_activity_at).total_seconds()
                     if idle_age >= idle_ttl_seconds:
                         sess.active = False

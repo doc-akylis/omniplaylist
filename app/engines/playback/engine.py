@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 import uuid
@@ -47,6 +48,12 @@ if TYPE_CHECKING:
 
 ResolveHook = Callable[[int, int], Awaitable[None]]
 SleepFn = Callable[[float], Awaitable[None]]
+
+logger = logging.getLogger("omniplaylist.playback.engine")
+
+DEFAULT_CLEANUP_INTERVAL_SECONDS = 300.0
+DEFAULT_IDLE_TTL_SECONDS = 1800.0
+DEFAULT_CLOSED_SESSION_TTL_SECONDS = 3600.0
 
 
 class _ActorPlaybackContext:
@@ -94,6 +101,12 @@ class PlaybackEngine:
         self._max_actors = max(8, int(max_actors))
         self._ctx_lock = threading.RLock()
         self._contexts: dict[str, _ActorPlaybackContext] = {}
+        self._cleanup_lock = threading.RLock()
+        self._cleanup_task: asyncio.Task[Any] | None = None
+        self._cleanup_stop_event: asyncio.Event | None = None
+        self._cleanup_runs = 0
+        self._last_cleanup_at: datetime | None = None
+        self._last_cleanup_summary: dict[str, int] | None = None
         self._shutdown_count = 0
         self._last_shutdown_at: datetime | None = None
 
@@ -717,6 +730,7 @@ class PlaybackEngine:
                     }
 
             self._cancel_pending_tasks_unlocked(ctx)
+            ctx.same_source_retries.clear()
             gen = ctx.state_machine.bump_generation()
             self._reset_state_to_idle_unlocked(
                 ctx,
@@ -1352,23 +1366,147 @@ class PlaybackEngine:
         )
         return {"has_track": True, "queue": ctx.queue.snapshot().model_dump(mode="json"), **play_res}
 
+    def is_periodic_cleanup_running(self) -> bool:
+        """Return True iff the background periodic cleanup task exists and has not finished."""
+        with self._cleanup_lock:
+            return self._cleanup_task is not None and not self._cleanup_task.done()
+
+    def start_periodic_cleanup(
+        self,
+        *,
+        interval_seconds: float = DEFAULT_CLEANUP_INTERVAL_SECONDS,
+        idle_ttl_seconds: float = DEFAULT_IDLE_TTL_SECONDS,
+        closed_session_ttl_seconds: float = DEFAULT_CLOSED_SESSION_TTL_SECONDS,
+    ) -> bool:
+        """Start a single background periodic cleanup task on the active event loop."""
+        loop = asyncio.get_running_loop()
+        clean_interval = max(0.01, float(interval_seconds))
+        with self._cleanup_lock:
+            existing = self._cleanup_task
+            if existing is not None and not existing.done():
+                if existing.get_loop() is loop:
+                    return False
+                old_stop = self._cleanup_stop_event
+                old_loop = existing.get_loop()
+                if not old_loop.is_closed():
+                    if old_stop is not None:
+                        old_loop.call_soon_threadsafe(old_stop.set)
+                    old_loop.call_soon_threadsafe(existing.cancel)
+            stop_event = asyncio.Event()
+            task = loop.create_task(
+                self._periodic_cleanup_loop(
+                    interval_seconds=clean_interval,
+                    idle_ttl_seconds=idle_ttl_seconds,
+                    closed_session_ttl_seconds=closed_session_ttl_seconds,
+                    stop_event=stop_event,
+                ),
+                name="omniplaylist_playback_cleanup",
+            )
+            self._cleanup_stop_event = stop_event
+            self._cleanup_task = task
+            return True
+
+    async def _periodic_cleanup_loop(
+        self,
+        *,
+        interval_seconds: float,
+        idle_ttl_seconds: float,
+        closed_session_ttl_seconds: float,
+        stop_event: asyncio.Event,
+    ) -> None:
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
+                break
+            except TimeoutError:
+                pass
+            except asyncio.CancelledError:
+                break
+
+            try:
+                summary = self.cleanup_inactive(
+                    idle_ttl_seconds=idle_ttl_seconds,
+                    closed_session_ttl_seconds=closed_session_ttl_seconds,
+                )
+                with self._cleanup_lock:
+                    self._cleanup_runs += 1
+                    self._last_cleanup_at = datetime.now(UTC)
+                    self._last_cleanup_summary = summary
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("PlaybackEngine periodic cleanup failed cleanly: %s", exc)
+
+    async def stop_periodic_cleanup(self) -> bool:
+        """Stop and await the periodic cleanup task so no orphan tasks remain across shutdowns."""
+        with self._cleanup_lock:
+            task = self._cleanup_task
+            stop_event = self._cleanup_stop_event
+            self._cleanup_task = None
+            self._cleanup_stop_event = None
+
+        if task is None:
+            return False
+
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        task_loop = task.get_loop()
+        if not task_loop.is_closed():
+            if stop_event is not None:
+                if running_loop is task_loop:
+                    stop_event.set()
+                else:
+                    task_loop.call_soon_threadsafe(stop_event.set)
+            if not task.done():
+                if running_loop is task_loop:
+                    task.cancel()
+                else:
+                    task_loop.call_soon_threadsafe(task.cancel)
+
+        if running_loop is task_loop:
+            await asyncio.gather(task, return_exceptions=True)
+        elif task.done():
+            try:
+                task.exception()
+            except (asyncio.CancelledError, BaseException):
+                pass
+        return True
+
     def cleanup_inactive(
         self,
         *,
-        idle_ttl_seconds: float = 1800.0,
-        closed_session_ttl_seconds: float = 3600.0,
+        idle_ttl_seconds: float = DEFAULT_IDLE_TTL_SECONDS,
+        closed_session_ttl_seconds: float = DEFAULT_CLOSED_SESSION_TTL_SECONDS,
     ) -> dict[str, int]:
         """Expire idle sessions, align orphaned state machines to IDLE, and prune inactive actor contexts."""
+        with self._ctx_lock:
+            items = list(self._contexts.items())
+
+        # Protect every actor with running tasks or in-flight transient resolution/buffering
+        protected_actors: set[str] = set()
+        for actor_key, ctx in items:
+            with ctx.lock:
+                has_live_task = (ctx.active_task is not None and not ctx.active_task.done()) or (
+                    ctx.active_recovery_task is not None and not ctx.active_recovery_task.done()
+                )
+                in_flight_state = ctx.state_machine.state in (
+                    PlaybackState.RESOLVING,
+                    PlaybackState.BUFFERING,
+                )
+                if has_live_task or in_flight_state:
+                    protected_actors.add(actor_key)
+
         session_cleanup = self.session_manager.cleanup_expired_sessions(
             idle_ttl_seconds=idle_ttl_seconds,
             closed_ttl_seconds=closed_session_ttl_seconds,
+            protected_actors=protected_actors,
         )
         now_mono = time.monotonic()
         reset_actors = 0
         evicted_actors = 0
-
-        with self._ctx_lock:
-            items = list(self._contexts.items())
 
         for actor_key, ctx in items:
             with ctx.lock:
@@ -1376,36 +1514,42 @@ class PlaybackEngine:
                 has_live_task = (ctx.active_task is not None and not ctx.active_task.done()) or (
                     ctx.active_recovery_task is not None and not ctx.active_recovery_task.done()
                 )
-                if not has_active and not has_live_task and ctx.state_machine.state != PlaybackState.IDLE:
-                    gen = ctx.state_machine.bump_generation()
-                    self._reset_state_to_idle_unlocked(
-                        ctx,
-                        session_id=None,
-                        request_id="cleanup",
-                        reason="idle_ttl_expired",
-                        generation=gen,
-                    )
-                    reset_actors += 1
+                if not has_active and not has_live_task:
+                    ctx.same_source_retries.clear()
+                    if ctx.state_machine.state != PlaybackState.IDLE:
+                        gen = ctx.state_machine.bump_generation()
+                        self._reset_state_to_idle_unlocked(
+                            ctx,
+                            session_id=None,
+                            request_id="cleanup",
+                            reason="idle_ttl_expired",
+                            generation=gen,
+                        )
+                        reset_actors += 1
 
         with self._ctx_lock:
             for actor_key, ctx in list(self._contexts.items()):
                 if self.session_manager.get_active_session(actor_key) is not None:
                     continue
-                has_live_task = (ctx.active_task is not None and not ctx.active_task.done()) or (
-                    ctx.active_recovery_task is not None and not ctx.active_recovery_task.done()
-                )
-                if (
-                    not has_live_task
-                    and ctx.state_machine.state == PlaybackState.IDLE
-                    and (now_mono - ctx.last_activity_monotonic) >= idle_ttl_seconds
-                ):
+                with ctx.lock:
+                    has_live_task = (ctx.active_task is not None and not ctx.active_task.done()) or (
+                        ctx.active_recovery_task is not None and not ctx.active_recovery_task.done()
+                    )
+                    is_idle_state = ctx.state_machine.state == PlaybackState.IDLE
+                    idle_age = now_mono - ctx.last_activity_monotonic
+                if not has_live_task and is_idle_state and idle_age >= idle_ttl_seconds:
                     self._contexts.pop(actor_key, None)
                     evicted_actors += 1
+
+        pruned_providers = self.circuit_breaker.cleanup_stale_providers(idle_ttl_seconds=closed_session_ttl_seconds)
+        pruned_events = self.events.prune_stale_events(max_age_seconds=closed_session_ttl_seconds)
 
         return {
             **session_cleanup,
             "reset_actors": reset_actors,
             "evicted_actors": evicted_actors,
+            "pruned_providers": pruned_providers,
+            "pruned_events": pruned_events,
         }
 
     def shutdown(self, *, reason: SessionCloseReason = SessionCloseReason.USER_STOPPED) -> dict[str, Any]:
@@ -1414,6 +1558,28 @@ class PlaybackEngine:
         cancelled_tasks = 0
         reset_actors = 0
         closed_sessions: list[PlaybackSession] = []
+
+        with self._cleanup_lock:
+            cleanup_task = self._cleanup_task
+            cleanup_stop = self._cleanup_stop_event
+            self._cleanup_task = None
+            self._cleanup_stop_event = None
+        if cleanup_task is not None and not cleanup_task.done():
+            tloop = cleanup_task.get_loop()
+            if not tloop.is_closed():
+                try:
+                    rloop = asyncio.get_running_loop()
+                except RuntimeError:
+                    rloop = None
+                if rloop is tloop:
+                    if cleanup_stop is not None:
+                        cleanup_stop.set()
+                    cleanup_task.cancel()
+                else:
+                    if cleanup_stop is not None:
+                        tloop.call_soon_threadsafe(cleanup_stop.set)
+                    tloop.call_soon_threadsafe(cleanup_task.cancel)
+                cancelled_tasks += 1
 
         with self._ctx_lock:
             actor_entries = list(self._contexts.items())
@@ -1527,6 +1693,9 @@ class PlaybackEngine:
                 "actors_count": actors_count,
                 "max_actors": self._max_actors,
                 "sessions": self.session_manager.counts(),
+                "cleanup_task_running": self.is_periodic_cleanup_running(),
+                "cleanup_runs": self._cleanup_runs,
+                "last_cleanup_at": self._last_cleanup_at.isoformat() if self._last_cleanup_at else None,
                 "shutdown_count": self._shutdown_count,
                 "last_shutdown_at": self._last_shutdown_at.isoformat() if self._last_shutdown_at else None,
             },

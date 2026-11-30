@@ -38,10 +38,13 @@ async def lifespan(app: FastAPI):
         f"[OmniPlaylist {APP_VERSION}] bind={settings.effective_bind_host()}:{settings.PORT} "
         f"exposure={settings.exposure_mode()} debug={settings.DEBUG}"
     )
+    playback_engine = get_playback_engine()
+    playback_engine.start_periodic_cleanup()
     try:
         yield
     finally:
-        get_playback_engine().shutdown()
+        await playback_engine.stop_periodic_cleanup()
+        playback_engine.shutdown()
 
 
 # Initialize FastAPI app
