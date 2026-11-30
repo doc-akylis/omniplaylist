@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
 from datetime import UTC, datetime, timedelta
@@ -13,12 +14,21 @@ from sqlmodel import Session
 
 from app.core.matcher import TrackMatcher
 from app.core.models import MusicSearchSession
+from app.core.security import SecurityValidationError, validate_external_url
+from app.engines.playback.recovery import ProviderCircuitBreaker, is_signed_url_expired
+from app.engines.playback.state import PlaybackErrorCategory
 from app.engines.source_quality_comparator import SourceQualityComparator
 from app.sources.base import (
     GroupedRecording,
     NormalizedTrackResult,
     ProviderAdapter,
+    ProviderAuthError,
+    ProviderError,
+    ProviderRateLimitError,
+    ProviderUpstreamError,
+    sanitize_provider_error,
 )
+from app.sources.playback_capabilities import PlaybackCapabilitiesRegistry
 from app.sources.registry import MusicSourceRegistry
 
 
@@ -71,6 +81,9 @@ class MusicSearchEngine:
         cache_ttl_sec: int = 300,
         per_provider_timeout_sec: float = 8.0,
         max_retries: int = 1,
+        max_cache_entries: int = 200,
+        circuit_breaker: ProviderCircuitBreaker | None = None,
+        capabilities_registry: PlaybackCapabilitiesRegistry | None = None,
     ):
         self.registry = registry or MusicSourceRegistry()
         self.matcher = matcher or TrackMatcher()
@@ -79,6 +92,11 @@ class MusicSearchEngine:
         self.cache_ttl_sec = cache_ttl_sec
         self.per_provider_timeout_sec = per_provider_timeout_sec
         self.max_retries = max_retries
+        self.max_cache_entries = max(10, int(max_cache_entries))
+        self.circuit_breaker = circuit_breaker
+        self.capabilities_registry = capabilities_registry or PlaybackCapabilitiesRegistry(
+            source_registry=self.registry
+        )
         self._mem_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
     def _build_effective_query(
@@ -113,6 +131,7 @@ class MusicSearchEngine:
         query: str,
         search_type: str,
         limit: int,
+        offset: int,
         artist: str | None,
         title: str | None,
         album: str | None,
@@ -133,19 +152,42 @@ class MusicSearchEngine:
                 "error": f"Credenciais pendentes: {', '.join(caps.missing_credentials)}",
             }
 
+        if self.circuit_breaker is not None and self.circuit_breaker.is_open(pid):
+            return [], {
+                "provider_id": pid,
+                "provider_name": caps.name,
+                "category": caps.category.value,
+                "status": "circuit_open",
+                "count": 0,
+                "latency_ms": 0.0,
+                "error": f"Circuit breaker temporariamente aberto para '{pid}'.",
+            }
+
         last_err: str | None = None
+        status_label = "error"
+        retry_after_sec: float | None = None
+        search_sig = inspect.signature(adapter.search_tracks)
+        supports_offset = "offset" in search_sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in search_sig.parameters.values()
+        )
+        search_kwargs: dict[str, Any] = {
+            "query": query,
+            "limit": limit,
+            "search_type": search_type,
+        }
+        if supports_offset:
+            search_kwargs["offset"] = offset
+
         for attempt in range(self.max_retries + 1):
             try:
                 await self.rate_limiter.wait(pid)
                 results = await asyncio.wait_for(
-                    adapter.search_tracks(
-                        query=query,
-                        limit=limit,
-                        search_type=search_type,
-                    ),
+                    adapter.search_tracks(**search_kwargs),
                     timeout=self.per_provider_timeout_sec,
                 )
                 elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
+                if self.circuit_breaker is not None:
+                    self.circuit_breaker.record_success(pid, latency_ms=elapsed_ms)
                 return results, {
                     "provider_id": pid,
                     "provider_name": caps.name,
@@ -155,12 +197,55 @@ class MusicSearchEngine:
                     "latency_ms": elapsed_ms,
                     "error": None,
                 }
+            except ProviderAuthError as exc:
+                if self.circuit_breaker is not None:
+                    self.circuit_breaker.record_failure(pid, PlaybackErrorCategory.INVALID_CREDENTIALS)
+                elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
+                return [], {
+                    "provider_id": pid,
+                    "provider_name": caps.name,
+                    "category": caps.category.value,
+                    "status": "auth_error",
+                    "count": 0,
+                    "latency_ms": elapsed_ms,
+                    "error": sanitize_provider_error(exc),
+                }
+            except ProviderRateLimitError as exc:
+                last_err = sanitize_provider_error(exc)
+                status_label = "rate_limited"
+                retry_after_sec = exc.retry_after_seconds
+                if self.circuit_breaker is not None:
+                    self.circuit_breaker.record_failure(pid, PlaybackErrorCategory.HTTP_429)
+                if attempt < self.max_retries and retry_after_sec is not None and retry_after_sec <= 1.0:
+                    await asyncio.sleep(retry_after_sec)
+                    continue
+                break
+            except ProviderUpstreamError as exc:
+                last_err = sanitize_provider_error(exc)
+                status_label = "error"
+                if self.circuit_breaker is not None:
+                    cat = (
+                        PlaybackErrorCategory.HTTP_5XX
+                        if (exc.status_code is not None and exc.status_code >= 500)
+                        else PlaybackErrorCategory.SOURCE_UNAVAILABLE
+                    )
+                    self.circuit_breaker.record_failure(pid, cat)
+                if exc.status_code is not None and 400 <= exc.status_code < 500:
+                    break
             except TimeoutError:
                 last_err = f"Timeout após {self.per_provider_timeout_sec:.1f}s"
                 status_label = "timeout"
+                if self.circuit_breaker is not None:
+                    self.circuit_breaker.record_failure(pid, PlaybackErrorCategory.TIMEOUT)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
-                last_err = f"Falha de transporte: {exc}"
+                last_err = f"Falha de transporte: {sanitize_provider_error(exc)}"
                 status_label = "error"
+                if self.circuit_breaker is not None:
+                    self.circuit_breaker.record_failure(pid, PlaybackErrorCategory.CONNECTION_INTERRUPTED)
+            except ProviderError as exc:
+                last_err = sanitize_provider_error(exc)
+                status_label = exc.error_category
+                break
             except Exception as exc:
                 # Non-transient / payload errors don't benefit from blind retries
                 elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
@@ -171,13 +256,13 @@ class MusicSearchEngine:
                     "status": "error",
                     "count": 0,
                     "latency_ms": elapsed_ms,
-                    "error": str(exc),
+                    "error": sanitize_provider_error(exc),
                 }
             if attempt < self.max_retries:
                 await asyncio.sleep(0.15)
 
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
-        return [], {
+        out_status: dict[str, Any] = {
             "provider_id": pid,
             "provider_name": caps.name,
             "category": caps.category.value,
@@ -186,6 +271,9 @@ class MusicSearchEngine:
             "latency_ms": elapsed_ms,
             "error": last_err,
         }
+        if retry_after_sec is not None:
+            out_status["retry_after_seconds"] = retry_after_sec
+        return [], out_status
 
     def _cache_key(
         self,
@@ -193,9 +281,42 @@ class MusicSearchEngine:
         search_type: str,
         provider_ids: list[str] | None,
         only_downloadable: bool,
+        offset: int = 0,
     ) -> str:
         pids = ",".join(sorted(provider_ids)) if provider_ids else "ALL"
-        return f"{search_type}:{effective_query.lower()}:{pids}:{only_downloadable}"
+        return f"{search_type}:{effective_query.lower()}:{pids}:{only_downloadable}:{max(0, int(offset))}"
+
+    def _prune_cache(self) -> None:
+        now = time.monotonic()
+        expired = [k for k, (exp_ts, _) in self._mem_cache.items() if exp_ts <= now]
+        for k in expired:
+            self._mem_cache.pop(k, None)
+        while len(self._mem_cache) >= self.max_cache_entries:
+            oldest_key = min(self._mem_cache.items(), key=lambda kv: kv[1][0])[0]
+            self._mem_cache.pop(oldest_key, None)
+
+    def _populate_group_playback_flags(self, grp: GroupedRecording) -> None:
+        playable_pids: list[str] = []
+        for cand in grp.candidates:
+            cap = self.capabilities_registry.get_capability(cand.provider_id)
+            if cap is None or not cap.provides_playable_url:
+                continue
+            if cap.requires_auth and not cap.auth_configured:
+                continue
+            raw_url = (cand.download_url or cand.preview_url or "").strip()
+            if not raw_url:
+                continue
+            allowed = self.capabilities_registry.get_allowed_hosts(cand.provider_id)
+            try:
+                validated = validate_external_url(raw_url, allowed_hosts=allowed, resolve_dns=False)
+            except SecurityValidationError:
+                continue
+            if not validated.lower().startswith("https://") or is_signed_url_expired(validated):
+                continue
+            if cand.provider_id not in playable_pids:
+                playable_pids.append(cand.provider_id)
+        grp.playable_providers = playable_pids
+        grp.has_playable_source = len(playable_pids) > 0
 
     async def search(
         self,
@@ -208,6 +329,7 @@ class MusicSearchEngine:
         isrc: str | None = None,
         provider_ids: list[str] | None = None,
         limit_per_provider: int = 10,
+        offset: int = 0,
         only_downloadable: bool = False,
         use_cache: bool = True,
     ) -> dict[str, Any]:
@@ -222,11 +344,12 @@ class MusicSearchEngine:
                 "total_raw_results": 0,
                 "total_groups": 0,
                 "downloadable_groups": 0,
+                "playable_groups": 0,
                 "provider_statuses": [],
                 "groups": [],
             }
 
-        ckey = self._cache_key(eff_query, st, provider_ids, only_downloadable)
+        ckey = self._cache_key(eff_query, st, provider_ids, only_downloadable, offset=offset)
         if use_cache and ckey in self._mem_cache:
             exp_ts, payload = self._mem_cache[ckey]
             if time.monotonic() < exp_ts:
@@ -239,6 +362,7 @@ class MusicSearchEngine:
                 query=eff_query,
                 search_type=st,
                 limit=limit_per_provider,
+                offset=offset,
                 artist=artist,
                 title=title,
                 album=album,
@@ -257,17 +381,19 @@ class MusicSearchEngine:
         grouped: list[GroupedRecording] = self.matcher.group_recordings(raw_results)
         enriched_groups: list[GroupedRecording] = []
         for grp in grouped:
+            self._populate_group_playback_flags(grp)
             comp = self.comparator.compare_group(grp)
             grp.comparison = comp.model_dump(mode="json")
             if only_downloadable and not grp.has_downloadable_source:
                 continue
             enriched_groups.append(grp)
 
-        # Rank groups: downloadable sources first, then highest comparison score
+        # Rank groups: downloadable sources first, then playable, then highest comparison score
         enriched_groups.sort(
             key=lambda g: (
                 1 if g.has_free_download else 0,
                 1 if g.has_downloadable_source else 0,
+                1 if g.has_playable_source else 0,
                 (g.comparison or {}).get("best_authorized", {}).get("total_score", 0.0)
                 if (g.comparison or {}).get("best_authorized")
                 else 0.0,
@@ -283,11 +409,13 @@ class MusicSearchEngine:
             "total_raw_results": len(raw_results),
             "total_groups": len(enriched_groups),
             "downloadable_groups": sum(1 for g in enriched_groups if g.has_downloadable_source),
+            "playable_groups": sum(1 for g in enriched_groups if g.has_playable_source),
             "provider_statuses": provider_statuses,
             "groups": [g.model_dump(mode="json") for g in enriched_groups],
         }
 
         if use_cache:
+            self._prune_cache()
             self._mem_cache[ckey] = (time.monotonic() + self.cache_ttl_sec, payload)
 
         if session is not None:

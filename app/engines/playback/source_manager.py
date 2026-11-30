@@ -44,6 +44,8 @@ class SourceRankingBreakdown(BaseModel):
     reasons: list[str] = Field(default_factory=list)
     range_support: RangeSupport = RangeSupport.UNKNOWN
     is_preview: bool = False
+    quality_evidence_type: str = "DECLARED"
+    origin_classification: str = "UNKNOWN_SOURCE"
     latency_ms: float | None = None
     recent_failures: int = 0
 
@@ -145,6 +147,17 @@ class PlaybackSourceManager:
         elif src.range_support == RangeSupport.UNKNOWN:
             score += 10.0
             reasons.append("Suporte a Range desconhecido (+10)")
+
+        # 4b. Declared vs verified quality evidence and transcode penalties
+        if src.quality_evidence_type in ("MEASURED", "VERIFIED"):
+            score += 25.0
+            reasons.append(f"Qualidade verificada [{src.quality_evidence_type}] (+25)")
+        if src.suspected_transcode or src.origin_classification in ("SUSPECTED_TRANSCODE", "FAKE_LOSSLESS"):
+            score -= 220.0
+            reasons.append("Transcodificação suspeita / falso lossless (-220)")
+        elif src.is_derivative and codec in _LOSSLESS_CODECS:
+            score -= 90.0
+            reasons.append("Derivativo marcado como lossless (-90)")
 
         # 5. Latency and failure history from circuit breaker
         stats = self.circuit_breaker.get_stats(src.provider_id)
@@ -251,6 +264,8 @@ class PlaybackSourceManager:
                     reasons=reasons,
                     range_support=src.range_support,
                     is_preview=src.is_preview,
+                    quality_evidence_type=src.quality_evidence_type,
+                    origin_classification=src.origin_classification,
                     latency_ms=lat_ms,
                     recent_failures=rec_fails,
                 )

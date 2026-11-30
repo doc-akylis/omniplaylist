@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
 from app.config import get_settings
+from app.core.matcher import TrackMatcher
 from app.core.models import AcquisitionRecord, AudioProvenance, DownloadJob, UnifiedTrack, UserHistory
 from app.core.security import (
     SecurityValidationError,
@@ -31,9 +32,11 @@ from app.engines.dj_intelligence import DJIntelligenceEngine, SequencerConfig
 from app.engines.music_discovery import MusicDiscoveryEngine
 from app.engines.playback.recovery import ProviderCircuitBreaker, is_signed_url_expired
 from app.engines.playback.state import PlaybackErrorCategory
+from app.sources.base import NormalizedTrackResult
 from app.sources.playback_capabilities import (
     PlaybackCapabilitiesRegistry,
     PlaybackSourceKind,
+    PlaybackTier,
     RangeSupport,
     ResolvedPlaybackSource,
     ResolvedSourceType,
@@ -89,6 +92,8 @@ class _ResolvedRemoteTarget:
     allowed_hosts: set[str]
     source_type: ResolvedSourceType
     range_support: RangeSupport
+    request_headers: tuple[tuple[str, str], ...] = ()
+    auth_query_params: tuple[tuple[str, str], ...] = ()
     security_blocked_reason: str | None = None
 
 
@@ -265,6 +270,11 @@ class PlaybackService:
                         bit_depth=track.bit_depth,
                         duration_ms=track.duration_ms,
                         license_info="Acervo local autorizado",
+                        quality_evidence_type="MEASURED"
+                        if (track.analyzed_at is not None or track.integrated_lufs is not None)
+                        else "DECLARED",
+                        origin_classification="LOCAL_FILE",
+                        playback_tier=PlaybackTier.LOCAL_FILE.value,
                         reason=(
                             "Arquivo local autorizado disponível para streaming com suporte a HTTP Range."
                             if not track.is_preview
@@ -311,6 +321,10 @@ class PlaybackService:
             bitrate_kbps: int | None = None,
             sample_rate_hz: int | None = None,
             bit_depth: int | None = None,
+            quality_evidence_type: str = "DECLARED",
+            origin_classification: str = "UNKNOWN_SOURCE",
+            suspected_transcode: bool = False,
+            is_derivative: bool = False,
         ) -> None:
             nonlocal remote_counter
             clean_url = (raw_url or "").strip() or None
@@ -467,6 +481,16 @@ class PlaybackService:
 
             is_prev = cap.source_kind == PlaybackSourceKind.PREVIEW
             res_type = ResolvedSourceType.AUTHORIZED_PREVIEW if is_prev else ResolvedSourceType.AUTHORIZED_STREAM
+            adapter = self.capabilities_registry.source_registry.get_adapter(cap.provider_id)
+            req_hdrs: tuple[tuple[str, str], ...] = ()
+            auth_qs: tuple[tuple[str, str], ...] = ()
+            if adapter is not None:
+                base_hdrs = adapter.get_stream_headers()
+                extra_hdrs, extra_qs = adapter.get_stream_auth()
+                merged_hdrs = {**base_hdrs, **extra_hdrs}
+                req_hdrs = tuple((str(k), str(v)) for k, v in merged_hdrs.items() if v)
+                auth_qs = tuple((str(k), str(v)) for k, v in extra_qs.items() if v)
+
             sources.append(
                 ResolvedPlaybackSource(
                     source_id=sid,
@@ -484,6 +508,11 @@ class PlaybackService:
                     bit_depth=bit_depth,
                     duration_ms=30000 if is_prev and cap.provider_id in ("deezer", "itunes") else track.duration_ms,
                     license_info=license_info or cap.license_or_region_restrictions,
+                    quality_evidence_type=quality_evidence_type,
+                    origin_classification=origin_classification,
+                    suspected_transcode=suspected_transcode,
+                    is_derivative=is_derivative,
+                    playback_tier=cap.playback_tier.value,
                     reason=(
                         f"Prévia autorizada via {cap.name} (proxy seguro)."
                         if is_prev
@@ -498,6 +527,8 @@ class PlaybackService:
                 allowed_hosts=allowed_hosts,
                 source_type=res_type,
                 range_support=cap.range_support,
+                request_headers=req_hdrs,
+                auth_query_params=auth_qs,
             )
 
         # 2. Provenance, download jobs, and acquisition records linked to this track
@@ -505,6 +536,12 @@ class PlaybackService:
             provenances = session.exec(select(AudioProvenance).where(AudioProvenance.track_id == track.id)).all()
             for prov in provenances:
                 if prov.provider or prov.source_url:
+                    ev_type = "VERIFIED" if prov.verification_status == "VERIFIED" else "DECLARED"
+                    orig_cls = prov.origin_classification or "UNKNOWN_SOURCE"
+                    susp = bool(
+                        orig_cls in ("SUSPECTED_TRANSCODE", "FAKE_LOSSLESS")
+                        or prov.verification_status == "SUSPECTED_TRANSCODE"
+                    )
                     _register_remote_candidate(
                         prov.provider,
                         prov.source_url,
@@ -513,6 +550,10 @@ class PlaybackService:
                         bitrate_kbps=prov.original_bitrate_kbps,
                         sample_rate_hz=prov.original_sample_rate_hz,
                         bit_depth=prov.original_bit_depth,
+                        quality_evidence_type=ev_type,
+                        origin_classification=orig_cls,
+                        suspected_transcode=susp,
+                        is_derivative=bool(orig_cls == "LOSSY_DERIVATIVE"),
                     )
 
             jobs = session.exec(select(DownloadJob).where(DownloadJob.track_id == track.id)).all()
@@ -677,9 +718,13 @@ class PlaybackService:
             transport=effective_transport,
         )
 
-        upstream_headers: dict[str, str] = {}
+        upstream_headers: dict[str, str] = {k: v for k, v in target.request_headers}
         if client_range:
             upstream_headers["Range"] = client_range
+
+        initial_host = (urlparse(current_url).hostname or "").lower().strip(".")
+        if target.auth_query_params:
+            current_url = str(httpx.URL(current_url).copy_merge_params(dict(target.auth_query_params)))
 
         resp: httpx.Response | None = None
         try:
@@ -700,6 +745,10 @@ class PlaybackService:
                     )
                     if is_signed_url_expired(current_url):
                         raise SecurityValidationError("URL assinada de redirecionamento expirada.")
+                    # Strip sensitive auth headers if redirected to another CDN host
+                    next_host = (urlparse(current_url).hostname or "").lower().strip(".")
+                    if next_host != initial_host:
+                        upstream_headers.pop("Authorization", None)
                     continue
                 break
             else:
@@ -855,6 +904,111 @@ class PlaybackService:
             raise HTTPException(status_code=404, detail=str(not_found)) from not_found
 
         return await self.stream_remote_target(target, request, transport=transport)
+
+    def register_discovered_sources(
+        self,
+        session: Session,
+        track: UnifiedTrack,
+        candidates: list[NormalizedTrackResult],
+    ) -> TrackPlaybackResolution:
+        """Persist verified playable discovery candidates into AudioProvenance cleanly for PlaybackSourceManager."""
+        if track.id is None:
+            raise ValueError("Faixa precisa possuir id persistido.")
+
+        existing_provs = session.exec(select(AudioProvenance).where(AudioProvenance.track_id == track.id)).all()
+        existing_pairs = {(p.provider, (p.source_url or "").strip()) for p in existing_provs}
+        added = False
+
+        for cand in candidates:
+            cap = self.capabilities_registry.get_capability(cand.provider_id)
+            if cap is None or not cap.provides_playable_url:
+                continue
+            if cap.requires_auth and not cap.auth_configured:
+                continue
+
+            raw_url = (cand.download_url or cand.preview_url or "").strip()
+            if not raw_url:
+                continue
+            allowed = self.capabilities_registry.get_allowed_hosts(cand.provider_id)
+            try:
+                validated = validate_stream_url(raw_url, allowed_hosts=allowed, resolve_dns=False)
+            except SecurityValidationError:
+                continue
+            if is_signed_url_expired(validated):
+                continue
+
+            pair = (cand.provider_id, validated)
+            if pair in existing_pairs:
+                continue
+            existing_pairs.add(pair)
+
+            top_fmt = cand.formats[0] if cand.formats else None
+            is_deriv = bool(top_fmt.is_derivative) if top_fmt is not None else False
+            orig_cls = cand.origin_classification or "UNKNOWN_SOURCE"
+            if is_deriv and orig_cls == "LOSSLESS_SOURCE":
+                orig_cls = "LOSSY_DERIVATIVE"
+
+            session.add(
+                AudioProvenance(
+                    track_id=track.id,
+                    provider=cand.provider_id,
+                    source_url=validated,
+                    license_info=cand.license_info or cand.permission.license_name,
+                    original_codec=cand.declared_codec or (top_fmt.codec if top_fmt else None),
+                    original_bitrate_kbps=cand.declared_bitrate_kbps or (top_fmt.bitrate_kbps if top_fmt else None),
+                    original_sample_rate_hz=cand.declared_sample_rate_hz
+                    or (top_fmt.sample_rate_hz if top_fmt else None),
+                    original_bit_depth=cand.declared_bit_depth or (top_fmt.bit_depth if top_fmt else None),
+                    origin_classification=orig_cls,
+                    verification_status="SUSPECTED_TRANSCODE" if cand.suspected_transcode else "DECLARED",
+                )
+            )
+            added = True
+
+        if added:
+            session.commit()
+
+        return self.resolve_track_sources(session, track)
+
+    async def discover_and_register_sources(
+        self,
+        session: Session,
+        track: UnifiedTrack,
+        search_engine: Any,
+        *,
+        provider_ids: list[str] | None = None,
+        limit_per_provider: int = 5,
+    ) -> TrackPlaybackResolution:
+        """Discover candidates across enabled providers, filter equivalent tracks, and register playable sources."""
+        if track.id is None:
+            raise ValueError("Faixa precisa possuir id persistido.")
+
+        matcher = TrackMatcher()
+        search_res = await search_engine.search(
+            artist=track.artist,
+            title=track.title,
+            session=None,
+            provider_ids=provider_ids,
+            limit_per_provider=limit_per_provider,
+            use_cache=True,
+        )
+
+        matched_candidates: list[NormalizedTrackResult] = []
+        for grp_raw in search_res.get("groups") or []:
+            for cand_raw in grp_raw.get("candidates") or []:
+                cand = NormalizedTrackResult.model_validate(cand_raw)
+                cand_track = UnifiedTrack(
+                    title=cand.title,
+                    artist=cand.artist,
+                    album=cand.album,
+                    duration_ms=cand.duration_ms,
+                    isrc=cand.isrc,
+                )
+                m = matcher.match(track, cand_track, strict_version=True)
+                if m.matched:
+                    matched_candidates.append(cand)
+
+        return self.register_discovered_sources(session, track, matched_candidates)
 
     def record_playback_event(
         self,

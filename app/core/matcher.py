@@ -278,10 +278,12 @@ class TrackMatcher:
                         break
                     continue
 
-                if norm_mbid and cluster["mbid"] and norm_mbid == cluster["mbid"]:
-                    matched_cluster = cluster
-                    matched_score = 0.99
-                    break
+                if norm_mbid and cluster["mbid"]:
+                    if norm_mbid == cluster["mbid"]:
+                        matched_cluster = cluster
+                        matched_score = 0.99
+                        break
+                    continue
 
                 title_sim = fuzz.token_sort_ratio(core_title, cluster["core_title"]) / 100.0
                 a_sort = fuzz.token_sort_ratio(clean_artist, cluster["clean_artist"]) / 100.0
@@ -289,7 +291,7 @@ class TrackMatcher:
                 artist_sim = (0.60 * a_sort) + (0.40 * a_set)
                 combined = (title_sim * 0.6) + (artist_sim * 0.4)
 
-                if combined >= self.fuzzy_threshold and title_sim >= 0.72 and artist_sim >= 0.70:
+                if combined >= self.fuzzy_threshold and title_sim >= 0.72 and artist_sim >= 0.70 and a_sort >= 0.55:
                     c_dur = cluster["duration_ms"]
                     both_full = not item.is_preview_only and not all(c.is_preview_only for c in cluster["candidates"])
                     if both_full and item.duration_ms and c_dur:
@@ -300,6 +302,13 @@ class TrackMatcher:
                         matched_score = combined
 
             if matched_cluster is not None:
+                # Deduplicate identical (provider_id, source_item_id) inside the same cluster
+                if any(
+                    c.provider_id == item.provider_id and c.source_item_id == item.source_item_id
+                    for c in matched_cluster["candidates"]
+                ):
+                    continue
+                prev_all_preview = all(c.is_preview_only for c in matched_cluster["candidates"])
                 matched_cluster["candidates"].append(item)
                 if norm_isrc and not matched_cluster["isrc"]:
                     matched_cluster["isrc"] = norm_isrc
@@ -311,11 +320,7 @@ class TrackMatcher:
                     matched_cluster["album"] = item.album
                 if not matched_cluster["duration_ms"] and item.duration_ms:
                     matched_cluster["duration_ms"] = item.duration_ms
-                elif (
-                    not item.is_preview_only
-                    and item.duration_ms
-                    and all(c.is_preview_only for c in matched_cluster["candidates"])
-                ):
+                elif not item.is_preview_only and item.duration_ms and prev_all_preview:
                     matched_cluster["duration_ms"] = item.duration_ms
                 matched_cluster["confidence"] = min(matched_cluster["confidence"], round(matched_score, 3))
             else:
