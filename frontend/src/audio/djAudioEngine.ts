@@ -1,5 +1,38 @@
 import type { DeckId, RgbWaveformPeaks } from '../types/music';
 
+export interface GlobalAudioEventHandlers {
+  onTimeUpdate?: (currentTime: number, duration: number) => void;
+  onDurationChange?: (duration: number) => void;
+  onLoadedMetadata?: (duration: number) => void;
+  onPlaying?: () => void;
+  onPause?: () => void;
+  onWaiting?: () => void;
+  onCanPlay?: () => void;
+  onEnded?: () => void;
+  onStalled?: () => void;
+  onError?: (code: number | null, message: string) => void;
+}
+
+export interface GlobalAudioSnapshot {
+  initialized: boolean;
+  src: string | null;
+  currentTime: number;
+  duration: number;
+  isPlaying: boolean;
+  ended: boolean;
+  readyState: number;
+  seekable: boolean;
+  volume: number;
+  muted: boolean;
+  error: string | null;
+}
+
+interface GlobalChannelGraph {
+  audio: HTMLAudioElement;
+  source: MediaElementAudioSourceNode | null;
+  gain: GainNode | null;
+}
+
 interface DeckGraph {
   audio: HTMLAudioElement;
   source: MediaElementAudioSourceNode;
@@ -33,6 +66,11 @@ class DualDeckAudioEngine {
   private masterBufR: Float32Array<ArrayBuffer> | null = null;
   private decks: Record<DeckId, DeckGraph | null> = { A: null, B: null };
   private deckErrors: Record<DeckId, string | null> = { A: null, B: null };
+  private globalChannel: GlobalChannelGraph | null = null;
+  private globalVolume = 0.85;
+  private globalMuted = false;
+  private globalError: string | null = null;
+  private audioContextInstancesCreated = 0;
   private crossfaderPos = 0; // -1 (A) to +1 (B)
   private essentiaPromise: Promise<unknown> | null = null;
 
@@ -40,6 +78,7 @@ class DualDeckAudioEngine {
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
+      this.audioContextInstancesCreated += 1;
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = 0.95;
 
@@ -102,6 +141,9 @@ class DualDeckAudioEngine {
     baseLatency: number | null;
     limiterActive: boolean;
     deckErrors: Record<DeckId, string | null>;
+    globalChannelInitialized: boolean;
+    globalError: string | null;
+    audioContextInstancesCreated: number;
   } {
     return {
       contextState: this.ctx?.state ?? 'uninitialized',
@@ -109,7 +151,239 @@ class DualDeckAudioEngine {
       baseLatency: this.ctx && 'baseLatency' in this.ctx ? this.ctx.baseLatency : null,
       limiterActive: Boolean(this.masterLimiter),
       deckErrors: { ...this.deckErrors },
+      globalChannelInitialized: Boolean(this.globalChannel),
+      globalError: this.globalError,
+      audioContextInstancesCreated: this.audioContextInstancesCreated,
     };
+  }
+
+  private tryEnsureContext(): AudioContext | null {
+    try {
+      const hasAudioCtx =
+        typeof window !== 'undefined' &&
+        Boolean(window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext);
+      if (!this.ctx && !hasAudioCtx) {
+        return null;
+      }
+      return this.ensureContext();
+    } catch {
+      return null;
+    }
+  }
+
+  private applyGlobalGain(): void {
+    if (!this.globalChannel) return;
+    const effective = this.globalMuted ? 0 : this.globalVolume;
+    this.globalChannel.audio.muted = this.globalMuted;
+    if (this.globalChannel.gain) {
+      // Linear GainNode control avoids quadratic attenuation against HTMLMediaElement.volume
+      this.globalChannel.audio.volume = 1;
+      const now = this.ctx?.currentTime ?? 0;
+      if (typeof this.globalChannel.gain.gain.setTargetAtTime === 'function') {
+        this.globalChannel.gain.gain.setTargetAtTime(effective, now, 0.015);
+      } else {
+        this.globalChannel.gain.gain.value = effective;
+      }
+    } else {
+      this.globalChannel.audio.volume = effective;
+    }
+  }
+
+  private ensureGlobalChannel(): GlobalChannelGraph {
+    if (this.globalChannel) {
+      return this.globalChannel;
+    }
+    const audio = new Audio();
+    audio.crossOrigin = 'anonymous';
+    audio.preload = 'metadata';
+
+    let source: MediaElementAudioSourceNode | null = null;
+    let gain: GainNode | null = null;
+    const ctx = this.tryEnsureContext();
+    if (ctx && typeof ctx.createMediaElementSource === 'function' && typeof ctx.createGain === 'function') {
+      try {
+        source = ctx.createMediaElementSource(audio);
+        gain = ctx.createGain();
+        source.connect(gain);
+        if (this.masterGain) {
+          gain.connect(this.masterGain);
+        } else {
+          gain.connect(ctx.destination);
+        }
+      } catch {
+        source = null;
+        gain = null;
+      }
+    }
+
+    this.globalChannel = { audio, source, gain };
+    this.applyGlobalGain();
+    return this.globalChannel;
+  }
+
+  public pauseAllDecks(): void {
+    this.decks.A?.audio.pause();
+    this.decks.B?.audio.pause();
+  }
+
+  public loadGlobalUrl(url: string): HTMLAudioElement {
+    const channel = this.ensureGlobalChannel();
+    this.globalError = null;
+    channel.audio.pause();
+    channel.audio.src = url;
+    channel.audio.load();
+    this.applyGlobalGain();
+    return channel.audio;
+  }
+
+  public async playGlobal(): Promise<void> {
+    this.pauseAllDecks();
+    const channel = this.ensureGlobalChannel();
+    if (this.ctx?.state === 'suspended') {
+      await this.ctx.resume().catch(() => {});
+    }
+    await channel.audio.play();
+  }
+
+  public pauseGlobal(): void {
+    this.globalChannel?.audio.pause();
+  }
+
+  public stopGlobal(): void {
+    if (!this.globalChannel) return;
+    const { audio } = this.globalChannel;
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.src = '';
+    if (typeof audio.load === 'function') {
+      audio.load();
+    }
+    try {
+      audio.currentTime = 0;
+    } catch {
+      // Ignore if element has no active media resource
+    }
+    this.globalError = null;
+  }
+
+  public seekGlobal(timeSec: number): boolean {
+    if (!this.globalChannel) return false;
+    const { audio } = this.globalChannel;
+    const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+    const seekableRanges = audio.seekable;
+    if (dur <= 0 && (!seekableRanges || seekableRanges.length === 0)) {
+      return false;
+    }
+    const clamped = dur > 0 ? Math.max(0, Math.min(timeSec, dur)) : Math.max(0, timeSec);
+    audio.currentTime = clamped;
+    return true;
+  }
+
+  public setGlobalVolume(volume: number): void {
+    const safe = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 0.85;
+    this.globalVolume = safe;
+    this.applyGlobalGain();
+  }
+
+  public setGlobalMuted(muted: boolean): void {
+    this.globalMuted = Boolean(muted);
+    this.applyGlobalGain();
+  }
+
+  public getGlobalState(): GlobalAudioSnapshot {
+    const audio = this.globalChannel?.audio ?? null;
+    if (!audio) {
+      return {
+        initialized: false,
+        src: null,
+        currentTime: 0,
+        duration: 0,
+        isPlaying: false,
+        ended: false,
+        readyState: 0,
+        seekable: false,
+        volume: this.globalVolume,
+        muted: this.globalMuted,
+        error: this.globalError,
+      };
+    }
+    const duration = Number.isFinite(audio.duration) ? audio.duration : 0;
+    const hasSeekable = Boolean(audio.seekable && audio.seekable.length > 0);
+    return {
+      initialized: true,
+      src: audio.getAttribute('src') || audio.src || null,
+      currentTime: Number.isFinite(audio.currentTime) ? audio.currentTime : 0,
+      duration,
+      isPlaying: !audio.paused && !audio.ended,
+      ended: Boolean(audio.ended),
+      readyState: audio.readyState ?? 0,
+      seekable: duration > 0 || hasSeekable,
+      volume: this.globalVolume,
+      muted: this.globalMuted,
+      error: this.globalError,
+    };
+  }
+
+  public subscribeGlobalEvents(handlers: GlobalAudioEventHandlers): () => void {
+    const { audio } = this.ensureGlobalChannel();
+    const readDur = () => (Number.isFinite(audio.duration) ? audio.duration : 0);
+
+    const onTimeUpdate = () => {
+      handlers.onTimeUpdate?.(Number.isFinite(audio.currentTime) ? audio.currentTime : 0, readDur());
+    };
+    const onDurationChange = () => handlers.onDurationChange?.(readDur());
+    const onLoadedMetadata = () => handlers.onLoadedMetadata?.(readDur());
+    const onPlaying = () => {
+      this.globalError = null;
+      handlers.onPlaying?.();
+    };
+    const onPause = () => handlers.onPause?.();
+    const onWaiting = () => handlers.onWaiting?.();
+    const onCanPlay = () => handlers.onCanPlay?.();
+    const onEnded = () => handlers.onEnded?.();
+    const onStalled = () => handlers.onStalled?.();
+    const onError = () => {
+      const code = audio.error?.code ?? null;
+      const msg = code ? `Erro de reprodução de mídia (código ${code})` : 'Erro ao reproduzir fluxo de áudio';
+      this.globalError = msg;
+      handlers.onError?.(code, msg);
+    };
+
+    audio.addEventListener('timeupdate', onTimeUpdate);
+    audio.addEventListener('durationchange', onDurationChange);
+    audio.addEventListener('loadedmetadata', onLoadedMetadata);
+    audio.addEventListener('playing', onPlaying);
+    audio.addEventListener('pause', onPause);
+    audio.addEventListener('waiting', onWaiting);
+    audio.addEventListener('canplay', onCanPlay);
+    audio.addEventListener('ended', onEnded);
+    audio.addEventListener('stalled', onStalled);
+    audio.addEventListener('error', onError);
+
+    return () => {
+      audio.removeEventListener('timeupdate', onTimeUpdate);
+      audio.removeEventListener('durationchange', onDurationChange);
+      audio.removeEventListener('loadedmetadata', onLoadedMetadata);
+      audio.removeEventListener('playing', onPlaying);
+      audio.removeEventListener('pause', onPause);
+      audio.removeEventListener('waiting', onWaiting);
+      audio.removeEventListener('canplay', onCanPlay);
+      audio.removeEventListener('ended', onEnded);
+      audio.removeEventListener('stalled', onStalled);
+      audio.removeEventListener('error', onError);
+    };
+  }
+
+  public disposeGlobalChannel(): void {
+    if (!this.globalChannel) return;
+    this.stopGlobal();
+    try {
+      this.globalChannel.source?.disconnect();
+      this.globalChannel.gain?.disconnect();
+    } catch {
+      // Ignore already disconnected Web Audio nodes
+    }
+    this.globalChannel = null;
   }
 
   private ensureDeck(deck: DeckId): DeckGraph {
@@ -215,6 +489,7 @@ class DualDeckAudioEngine {
   }
 
   public async play(deck: DeckId): Promise<void> {
+    this.pauseGlobal();
     const graph = this.ensureDeck(deck);
     if (this.ctx?.state === 'suspended') {
       await this.ctx.resume();
