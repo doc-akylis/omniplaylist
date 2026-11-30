@@ -6,10 +6,10 @@ import asyncio
 import json
 import logging
 import re
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import StrEnum
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -29,10 +29,15 @@ from app.core.security import (
 )
 from app.engines.dj_intelligence import DJIntelligenceEngine, SequencerConfig
 from app.engines.music_discovery import MusicDiscoveryEngine
+from app.engines.playback.recovery import ProviderCircuitBreaker, is_signed_url_expired
+from app.engines.playback.state import PlaybackErrorCategory
 from app.sources.playback_capabilities import (
     PlaybackCapabilitiesRegistry,
     PlaybackSourceKind,
     RangeSupport,
+    ResolvedPlaybackSource,
+    ResolvedSourceType,
+    TrackPlaybackResolution,
 )
 
 logger = logging.getLogger("omniplaylist.playback")
@@ -48,55 +53,6 @@ _UPSTREAM_CONTENT_RANGE_RE = re.compile(r"^bytes (\d+)-(\d+)/(\d+|\*)$")
 _UPSTREAM_416_RANGE_RE = re.compile(r"^bytes \*/(\d+)$")
 _CATALOG_PROVIDERS = ("spotify", "musicbrainz", "discogs")
 _STREAMING_NO_URL_PROVIDERS = ("qobuz", "sevendigital", "rights_foundry")
-
-
-class ResolvedSourceType(StrEnum):
-    """Explicit classification of a track's resolved playback source."""
-
-    LOCAL_FILE = "local_file"
-    AUTHORIZED_PREVIEW = "authorized_preview"
-    AUTHORIZED_STREAM = "authorized_stream"
-    UNAVAILABLE = "unavailable"
-    METADATA_ONLY = "metadata_only"
-
-
-class ResolvedPlaybackSource(BaseModel):
-    """Frontend-safe representation of a resolved track source (never contains raw secrets or internal URLs)."""
-
-    source_id: str
-    provider_id: str
-    provider_name: str
-    source_type: ResolvedSourceType
-    playable: bool
-    is_preview: bool = False
-    requires_proxy: bool = False
-    range_support: RangeSupport = RangeSupport.UNKNOWN
-    stream_url: str | None = None
-    codec: str | None = None
-    bitrate_kbps: int | None = None
-    sample_rate_hz: int | None = None
-    bit_depth: int | None = None
-    duration_ms: int | None = None
-    license_info: str | None = None
-    reason: str = ""
-
-
-class TrackPlaybackResolution(BaseModel):
-    """Complete source resolution and playback metadata bundle for a track."""
-
-    track_id: int
-    title: str
-    artist: str
-    album: str | None = None
-    duration_ms: int | None = None
-    cover_url: str | None = None
-    playable: bool
-    recommended_source_id: str | None = None
-    recommended_stream_url: str | None = None
-    recommended_source_type: ResolvedSourceType
-    playback_metadata: dict[str, Any] = Field(default_factory=dict)
-    sources: list[ResolvedPlaybackSource] = Field(default_factory=list)
-    unavailable_reason: str | None = None
 
 
 class PlaybackEventRequest(BaseModel):
@@ -241,11 +197,13 @@ class PlaybackService:
         discovery_engine: MusicDiscoveryEngine | None = None,
         dj_intelligence: DJIntelligenceEngine | None = None,
         stream_transport: httpx.AsyncBaseTransport | None = None,
+        circuit_breaker: ProviderCircuitBreaker | None = None,
     ):
         self.capabilities_registry = capabilities_registry or PlaybackCapabilitiesRegistry()
         self.discovery_engine = discovery_engine or MusicDiscoveryEngine()
         self.dj_intelligence = dj_intelligence or DJIntelligenceEngine()
         self._stream_transport = stream_transport
+        self.circuit_breaker = circuit_breaker or ProviderCircuitBreaker()
 
     def _build_playback_metadata(self, track: UnifiedTrack) -> dict[str, Any]:
         return {
@@ -474,6 +432,8 @@ class PlaybackService:
             sid = f"{cap.provider_id}_{remote_counter}"
             try:
                 validated = validate_stream_url(clean_url, allowed_hosts=allowed_hosts, resolve_dns=False)
+                if is_signed_url_expired(validated):
+                    raise SecurityValidationError("URL assinada de stream expirada.")
             except SecurityValidationError as sec_err:
                 logger.warning(
                     "Blocked unsafe source URL for track_id=%s provider=%s (%s)",
@@ -698,6 +658,8 @@ class PlaybackService:
                 allowed_hosts=target.allowed_hosts,
                 resolve_dns=False,
             )
+            if is_signed_url_expired(current_url):
+                raise SecurityValidationError("URL assinada de stream expirada.")
         except SecurityValidationError as sec_err:
             logger.warning(
                 "Rejected remote stream for provider=%s (%s)",
@@ -706,6 +668,7 @@ class PlaybackService:
             )
             raise HTTPException(status_code=403, detail=str(sec_err)) from sec_err
 
+        started_mono = time.monotonic()
         client_timeout = httpx.Timeout(timeout, connect=min(timeout, 8.0), read=timeout, write=10.0)
         effective_transport = transport if transport is not None else self._stream_transport
         client = build_safe_async_client(
@@ -735,6 +698,8 @@ class PlaybackService:
                         allowed_hosts=target.allowed_hosts,
                         resolve_dns=False,
                     )
+                    if is_signed_url_expired(current_url):
+                        raise SecurityValidationError("URL assinada de redirecionamento expirada.")
                     continue
                 break
             else:
@@ -754,12 +719,14 @@ class PlaybackService:
             if resp is not None:
                 await resp.aclose()
             await client.aclose()
+            self.circuit_breaker.record_failure(target.provider_id, PlaybackErrorCategory.TIMEOUT)
             logger.warning("Upstream timeout streaming provider=%s", target.provider_id)
             raise HTTPException(status_code=504, detail="Tempo limite excedido ao conectar à origem de áudio.") from exc
         except httpx.HTTPError as exc:
             if resp is not None:
                 await resp.aclose()
             await client.aclose()
+            self.circuit_breaker.record_failure(target.provider_id, PlaybackErrorCategory.CONNECTION_INTERRUPTED)
             logger.warning("Upstream HTTP error streaming provider=%s", target.provider_id)
             raise HTTPException(status_code=502, detail="Erro de comunicação com a origem de áudio.") from exc
 
@@ -777,12 +744,19 @@ class PlaybackService:
         if resp.status_code in (404, 410):
             await resp.aclose()
             await client.aclose()
+            self.circuit_breaker.record_failure(target.provider_id, PlaybackErrorCategory.HTTP_404)
             raise HTTPException(status_code=404, detail="Fonte de áudio remota indisponível na origem.")
 
         if resp.status_code not in (200, 206):
             status = resp.status_code
             await resp.aclose()
             await client.aclose()
+            fail_cat = (
+                PlaybackErrorCategory.HTTP_429
+                if status == 429
+                else (PlaybackErrorCategory.HTTP_403 if status == 403 else PlaybackErrorCategory.HTTP_5XX)
+            )
+            self.circuit_breaker.record_failure(target.provider_id, fail_cat)
             logger.warning("Unexpected upstream status=%s for provider=%s", status, target.provider_id)
             raise HTTPException(status_code=502, detail=f"Origem de áudio respondeu com status inválido ({status}).")
 
@@ -821,6 +795,11 @@ class PlaybackService:
             await resp.aclose()
             await client.aclose()
             raise
+
+        self.circuit_breaker.record_success(
+            target.provider_id,
+            latency_ms=(time.monotonic() - started_mono) * 1000.0,
+        )
 
         async def _stream_chunks() -> AsyncIterator[bytes]:
             total_sent = 0

@@ -29,6 +29,55 @@ class RangeSupport(StrEnum):
     UNKNOWN = "unknown"
 
 
+class ResolvedSourceType(StrEnum):
+    """Explicit classification of a track's resolved playback source."""
+
+    LOCAL_FILE = "local_file"
+    AUTHORIZED_PREVIEW = "authorized_preview"
+    AUTHORIZED_STREAM = "authorized_stream"
+    UNAVAILABLE = "unavailable"
+    METADATA_ONLY = "metadata_only"
+
+
+class ResolvedPlaybackSource(BaseModel):
+    """Frontend-safe representation of a resolved track source (never contains raw secrets or internal URLs)."""
+
+    source_id: str
+    provider_id: str
+    provider_name: str
+    source_type: ResolvedSourceType
+    playable: bool
+    is_preview: bool = False
+    requires_proxy: bool = False
+    range_support: RangeSupport = RangeSupport.UNKNOWN
+    stream_url: str | None = None
+    codec: str | None = None
+    bitrate_kbps: int | None = None
+    sample_rate_hz: int | None = None
+    bit_depth: int | None = None
+    duration_ms: int | None = None
+    license_info: str | None = None
+    reason: str = ""
+
+
+class TrackPlaybackResolution(BaseModel):
+    """Complete source resolution and playback metadata bundle for a track."""
+
+    track_id: int
+    title: str
+    artist: str
+    album: str | None = None
+    duration_ms: int | None = None
+    cover_url: str | None = None
+    playable: bool
+    recommended_source_id: str | None = None
+    recommended_stream_url: str | None = None
+    recommended_source_type: ResolvedSourceType
+    playback_metadata: dict[str, object] = Field(default_factory=dict)
+    sources: list[ResolvedPlaybackSource] = Field(default_factory=list)
+    unavailable_reason: str | None = None
+
+
 class PlaybackProviderCapability(BaseModel):
     """Verifiable playback, metadata, auth, proxy, and Range capability descriptor."""
 
