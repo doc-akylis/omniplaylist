@@ -1,15 +1,25 @@
-"""Playback API routes: capabilities, source resolution, play history events, and queue optimization."""
+"""Playback API routes: capabilities, source resolution, engine state, sessions, queue, and history."""
 
 from __future__ import annotations
 
-from typing import Any
+import hashlib
+from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
-from sqlmodel import Session
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
+from sqlmodel import Session, select
 
-from app.core.auth import require_admin, require_read_access
+from app.core.auth import ADMIN_SESSION_COOKIE, require_admin, require_read_access
 from app.core.database import get_session
 from app.core.models import UnifiedTrack
+from app.engines.playback import (
+    DuplicatePolicy,
+    InvalidStateTransitionError,
+    PlaybackErrorCategory,
+    QualityPreference,
+    RepeatMode,
+    get_playback_engine,
+)
 from app.engines.playback_service import (
     PlaybackEventRequest,
     QueueOptimizeRequest,
@@ -17,6 +27,85 @@ from app.engines.playback_service import (
 )
 
 router = APIRouter(prefix="/playback", tags=["OmniPlaylist 2.2 Playback Backend"])
+
+
+class PlayStartRequest(BaseModel):
+    """Request to start resolving and playing a track via the central PlaybackEngine."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    track_id: int = Field(..., ge=1)
+    source_id: str | None = Field(default=None, max_length=80)
+    preference: QualityPreference = QualityPreference.LOSSLESS_FIRST
+    auto_play: bool = True
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class SessionTransitionRequest(BaseModel):
+    """State lifecycle, progress report, or failure recovery action on an existing playback session."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["play", "pause", "resume", "buffering", "progress", "report_failure"]
+    played_seconds: float | None = Field(default=None, ge=0.0)
+    duration_seconds: float | None = Field(default=None, gt=0.0)
+    progress_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    completed: bool = False
+    error_category: PlaybackErrorCategory | None = None
+    status_code: int | None = Field(default=None, ge=100, le=599)
+    retry_after: str | None = Field(default=None, max_length=64)
+    error_message: str | None = Field(default=None, max_length=300)
+
+
+class PlaybackStopRequest(BaseModel):
+    """Optional session-scoped stop request."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str | None = Field(default=None, max_length=64)
+
+
+class QueueItemsRequest(BaseModel):
+    """Insert tracks or copy a library playlist into the independent playback queue."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["add", "play_next", "insert_priority", "play_now", "load_playlist"]
+    track_ids: list[int] = Field(default_factory=list, max_length=200)
+    playlist_id: int | None = Field(default=None, ge=1)
+    duplicate_policy: DuplicatePolicy | None = None
+    replace: bool = True
+
+
+class QueueReorderRequest(BaseModel):
+    """Reorder items in the playback queue by index or explicit ordered track_ids."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    from_index: int | None = Field(default=None, ge=0)
+    to_index: int | None = Field(default=None, ge=0)
+    ordered_track_ids: list[int] | None = Field(default=None, max_length=200)
+
+
+class QueueControlRequest(BaseModel):
+    """Control playback queue navigation, shuffle, repeat, and clearing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["next", "previous", "shuffle", "repeat", "clear"]
+    enabled: bool | None = None
+    repeat_mode: RepeatMode | None = None
+    force_advance: bool = True
+    seed: int | None = None
+
+
+def _resolve_actor(request: Request) -> str:
+    """Derive non-secret isolated actor key from HttpOnly session cookie or local owner fallback."""
+    session_cookie = request.cookies.get(ADMIN_SESSION_COOKIE)
+    if session_cookie and session_cookie.strip():
+        digest = hashlib.sha256(session_cookie.strip().encode("utf-8")).hexdigest()[:16]
+        return f"session:{digest}"
+    return "local_owner"
 
 
 @router.get("/capabilities", dependencies=[Depends(require_read_access)])
@@ -33,14 +122,19 @@ def get_playback_capabilities() -> dict[str, Any]:
 @router.get("/resolve/{track_id}", dependencies=[Depends(require_read_access)])
 def resolve_track_playback(
     track_id: int,
+    preference: QualityPreference = Query(default=QualityPreference.LOSSLESS_FIRST),
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
-    """Resolve local, preview, stream, unavailable, and metadata-only sources for a track safely."""
+    """Resolve local, preview, stream, unavailable, and metadata-only sources plus deterministic selection ranking."""
     track = session.get(UnifiedTrack, track_id)
     if not track:
         raise HTTPException(status_code=404, detail="Track not found")
     svc = get_playback_service()
-    return svc.resolve_track_sources(session, track).model_dump(mode="json")
+    engine = get_playback_engine()
+    res = svc.resolve_track_sources(session, track).model_dump(mode="json")
+    selection = engine.source_manager.select_sources(session, track, preference=preference)
+    res["selection"] = selection.model_dump(mode="json")
+    return res
 
 
 @router.post("/tracks/{track_id}/played")
@@ -69,3 +163,241 @@ def optimize_playback_queue(
         return svc.optimize_playback_queue(session, payload)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/state", dependencies=[Depends(require_read_access)])
+def get_playback_state(request: Request) -> dict[str, Any]:
+    """Return current PlaybackEngine state, active session, independent queue, and recent transitions."""
+    actor = _resolve_actor(request)
+    return get_playback_engine().get_state_snapshot(actor)
+
+
+@router.get("/sessions/{session_id}", dependencies=[Depends(require_read_access)])
+def get_playback_session(session_id: str, request: Request) -> dict[str, Any]:
+    """Return isolated playback session metadata and diagnostic errors for the owning actor."""
+    actor = _resolve_actor(request)
+    try:
+        sess = get_playback_engine().session_manager.require_session_access(session_id, actor)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {"session": sess.model_dump(mode="json")}
+
+
+@router.post("/play", dependencies=[Depends(require_admin)])
+async def start_playback(
+    payload: PlayStartRequest,
+    request: Request,
+    db_session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Start or switch playback for track_id through the central state machine and source manager."""
+    actor = _resolve_actor(request)
+    engine = get_playback_engine()
+    try:
+        return await engine.request_play(
+            db_session,
+            actor=actor,
+            track_id=payload.track_id,
+            source_id=payload.source_id,
+            preference=payload.preference,
+            auto_play=payload.auto_play,
+            request_origin="api",
+            idempotency_key=payload.idempotency_key,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/sessions/{session_id}/transition", dependencies=[Depends(require_admin)])
+async def transition_playback_session(
+    session_id: str,
+    payload: SessionTransitionRequest,
+    request: Request,
+    db_session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Execute a validated state transition, progress report, or failure recovery on an active session."""
+    actor = _resolve_actor(request)
+    engine = get_playback_engine()
+    try:
+        if payload.action == "play":
+            return engine.mark_playing(actor=actor, session_id=session_id)
+        if payload.action == "pause":
+            return engine.pause(actor=actor, session_id=session_id)
+        if payload.action == "resume":
+            return engine.resume(actor=actor, session_id=session_id)
+        if payload.action == "buffering":
+            return engine.mark_buffering(actor=actor, session_id=session_id)
+        if payload.action == "progress":
+            return engine.report_progress(
+                db_session,
+                actor=actor,
+                session_id=session_id,
+                played_seconds=payload.played_seconds or 0.0,
+                duration_seconds=payload.duration_seconds,
+                progress_ratio=payload.progress_ratio,
+                completed=payload.completed,
+            )
+        return await engine.handle_failure(
+            db_session,
+            actor=actor,
+            session_id=session_id,
+            category=payload.error_category,
+            status_code=payload.status_code,
+            retry_after_header=payload.retry_after,
+            message=payload.error_message,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except InvalidStateTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/stop", dependencies=[Depends(require_admin)])
+def stop_playback(
+    request: Request,
+    payload: PlaybackStopRequest | None = None,
+) -> dict[str, Any]:
+    """Stop active playback cleanly and close the active session."""
+    actor = _resolve_actor(request)
+    engine = get_playback_engine()
+    try:
+        return engine.stop(actor=actor, session_id=payload.session_id if payload else None)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except InvalidStateTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/queue", dependencies=[Depends(require_read_access)])
+def get_playback_queue(request: Request) -> dict[str, Any]:
+    """Return the independent in-memory playback queue for the current actor."""
+    actor = _resolve_actor(request)
+    snap = get_playback_engine().get_queue(actor).snapshot()
+    return snap.model_dump(mode="json")
+
+
+@router.post("/queue/items", dependencies=[Depends(require_admin)])
+async def modify_playback_queue_items(
+    payload: QueueItemsRequest,
+    request: Request,
+    db_session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Add, prioritize, play next, play now, or copy a library playlist into the playback queue."""
+    actor = _resolve_actor(request)
+    engine = get_playback_engine()
+    queue = engine.get_queue(actor)
+
+    if payload.action == "load_playlist":
+        if payload.playlist_id is None:
+            raise HTTPException(status_code=400, detail="playlist_id é obrigatório para action='load_playlist'.")
+        try:
+            snap = queue.load_from_playlist(db_session, payload.playlist_id, replace=payload.replace)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        engine._emit_queue_updated(actor, snap, action="load_playlist")
+        return snap.model_dump(mode="json")
+
+    if not payload.track_ids:
+        raise HTTPException(status_code=400, detail="Informe ao menos um track_id válido.")
+
+    existing = set(db_session.exec(select(UnifiedTrack.id).where(UnifiedTrack.id.in_(payload.track_ids))).all())
+    missing = [tid for tid in payload.track_ids if tid not in existing]
+    if missing:
+        raise HTTPException(status_code=404, detail=f"Faixa(s) não encontrada(s): {missing}")
+
+    if payload.action == "add":
+        snap = queue.add(payload.track_ids, duplicate_policy=payload.duplicate_policy)
+        engine._emit_queue_updated(actor, snap, action="add")
+        return snap.model_dump(mode="json")
+    if payload.action == "play_next":
+        snap = queue.play_next(payload.track_ids[0], duplicate_policy=payload.duplicate_policy)
+        engine._emit_queue_updated(actor, snap, action="play_next")
+        return snap.model_dump(mode="json")
+    if payload.action == "insert_priority":
+        snap = queue.insert_priority(payload.track_ids[0], duplicate_policy=payload.duplicate_policy)
+        engine._emit_queue_updated(actor, snap, action="insert_priority")
+        return snap.model_dump(mode="json")
+
+    # action == "play_now"
+    _item, snap = queue.play_now(payload.track_ids[0])
+    engine._emit_queue_updated(actor, snap, action="play_now")
+    play_res = await engine.request_play(
+        db_session,
+        actor=actor,
+        track_id=payload.track_ids[0],
+        request_origin="queue_play_now",
+    )
+    return {"queue": engine.get_queue(actor).snapshot().model_dump(mode="json"), "playback": play_res}
+
+
+@router.delete("/queue/items/{item_id}", dependencies=[Depends(require_admin)])
+def remove_playback_queue_item(item_id: str, request: Request) -> dict[str, Any]:
+    """Remove an item by item_id from the actor's playback queue."""
+    actor = _resolve_actor(request)
+    engine = get_playback_engine()
+    removed, snap = engine.get_queue(actor).remove(item_id=item_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"Item '{item_id}' não encontrado na fila.")
+    engine._emit_queue_updated(actor, snap, action="remove")
+    return snap.model_dump(mode="json")
+
+
+@router.put("/queue/reorder", dependencies=[Depends(require_admin)])
+def reorder_playback_queue(payload: QueueReorderRequest, request: Request) -> dict[str, Any]:
+    """Reorder items in the playback queue without modifying any persisted playlist."""
+    actor = _resolve_actor(request)
+    engine = get_playback_engine()
+    queue = engine.get_queue(actor)
+
+    if payload.ordered_track_ids is not None:
+        snap = queue.apply_ordered_track_ids(payload.ordered_track_ids)
+    elif payload.from_index is not None and payload.to_index is not None:
+        try:
+            snap = queue.reorder(payload.from_index, payload.to_index)
+        except IndexError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Informe 'from_index' e 'to_index' ou 'ordered_track_ids'.",
+        )
+    engine._emit_queue_updated(actor, snap, action="reorder")
+    return snap.model_dump(mode="json")
+
+
+@router.post("/queue/control", dependencies=[Depends(require_admin)])
+async def control_playback_queue(
+    payload: QueueControlRequest,
+    request: Request,
+    db_session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Control next, previous, shuffle, repeat mode, and clearing on the actor's queue."""
+    actor = _resolve_actor(request)
+    engine = get_playback_engine()
+    queue = engine.get_queue(actor)
+
+    if payload.action == "next":
+        return await engine.next_track(db_session, actor=actor, force_advance=payload.force_advance)
+    if payload.action == "previous":
+        return await engine.previous_track(db_session, actor=actor, force_retreat=payload.force_advance)
+    if payload.action == "shuffle":
+        if payload.enabled is None:
+            raise HTTPException(status_code=400, detail="enabled é obrigatório para action='shuffle'.")
+        snap = queue.set_shuffle(payload.enabled, seed=payload.seed)
+        engine._emit_queue_updated(actor, snap, action="shuffle")
+        return snap.model_dump(mode="json")
+    if payload.action == "repeat":
+        if payload.repeat_mode is None:
+            raise HTTPException(status_code=400, detail="repeat_mode é obrigatório para action='repeat'.")
+        snap = queue.set_repeat_mode(payload.repeat_mode)
+        engine._emit_queue_updated(actor, snap, action="repeat")
+        return snap.model_dump(mode="json")
+
+    snap = queue.clear()
+    engine._emit_queue_updated(actor, snap, action="clear")
+    return snap.model_dump(mode="json")
