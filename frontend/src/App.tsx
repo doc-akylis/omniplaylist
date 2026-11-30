@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiClient } from './api/client';
 import { djAudioEngine } from './audio/djAudioEngine';
+import { GlobalPlayer } from './components/player/GlobalPlayer';
 import { Sidebar } from './components/Sidebar';
+import { PlayerProvider } from './context/PlayerContext';
 import type {
   AppView,
   DeckId,
@@ -332,100 +334,103 @@ export function App() {
   };
 
   return (
-    <div className="min-h-screen flex bg-[#0B0D12] text-slate-200">
-      <Sidebar
-        activeView={activeView}
-        onNavigate={setActiveView}
-        collapsed={sidebarCollapsed}
-        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
-        wsConnected={wsConnected}
-        deckA={deckA}
-        deckB={deckB}
-        securityStatus={securityStatus}
-        onSecurityRefresh={refreshSecurityStatus}
-      />
+    <PlayerProvider tracks={tracks} authEpoch={securityStatus?.admin_authenticated ? 1 : 0}>
+      <div className="min-h-screen flex bg-[#0B0D12] text-slate-200">
+        <Sidebar
+          activeView={activeView}
+          onNavigate={setActiveView}
+          collapsed={sidebarCollapsed}
+          onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+          wsConnected={wsConnected}
+          deckA={deckA}
+          deckB={deckB}
+          securityStatus={securityStatus}
+          onSecurityRefresh={refreshSecurityStatus}
+        />
 
-      <main className="flex-1 min-w-0 p-3 md:p-4 overflow-y-auto">
-        {activeView === 'dj-mode' && (
-          <DjModeProView
-            tracks={tracks}
-            playlistFilterTracks={djPlaylistTracks}
-            onClearPlaylistFilter={() => setDjPlaylistTracks(null)}
-            deckA={deckA}
-            deckB={deckB}
-            crossfader={crossfader}
-            onLoadTrack={handleLoadTrack}
-            onTogglePlay={handleTogglePlay}
-            onCue={handleCue}
-            onSync={handleSync}
-            onSeek={handleSeek}
-            onPitchChange={handlePitchChange}
-            onTogglePitchRange={handleTogglePitchRange}
-            onToggleKeyLock={handleToggleKeyLock}
-            onEqChange={handleEqChange}
-            onFilterChange={handleFilterChange}
-            onHotCueClick={handleHotCueClick}
-            onCrossfaderChange={handleCrossfaderChange}
-            onRefreshTracks={refreshTracks}
-          />
-        )}
+        <main className="flex-1 min-w-0 p-3 md:p-4 pb-24 overflow-y-auto">
+          {activeView === 'dj-mode' && (
+            <DjModeProView
+              tracks={tracks}
+              playlistFilterTracks={djPlaylistTracks}
+              onClearPlaylistFilter={() => setDjPlaylistTracks(null)}
+              deckA={deckA}
+              deckB={deckB}
+              crossfader={crossfader}
+              onLoadTrack={handleLoadTrack}
+              onTogglePlay={handleTogglePlay}
+              onCue={handleCue}
+              onSync={handleSync}
+              onSeek={handleSeek}
+              onPitchChange={handlePitchChange}
+              onTogglePitchRange={handleTogglePitchRange}
+              onToggleKeyLock={handleToggleKeyLock}
+              onEqChange={handleEqChange}
+              onFilterChange={handleFilterChange}
+              onHotCueClick={handleHotCueClick}
+              onCrossfaderChange={handleCrossfaderChange}
+              onRefreshTracks={refreshTracks}
+            />
+          )}
 
-        {activeView === 'spectrum' && (
-          <SpectrumInspectorView
-            tracks={tracks}
-            deckA={deckA}
-            deckB={deckB}
-            onRefreshTracks={refreshTracks}
-          />
-        )}
+          {activeView === 'spectrum' && (
+            <SpectrumInspectorView
+              tracks={tracks}
+              deckA={deckA}
+              deckB={deckB}
+              onRefreshTracks={refreshTracks}
+            />
+          )}
 
-        {activeView === 'quality-dashboard' && (
-          <QualityDashboardView
-            onNavigateToFilteredLibrary={(filterKey) => {
-              setQualityFilter(filterKey);
-              setActiveView('library');
-            }}
-          />
-        )}
+          {activeView === 'quality-dashboard' && (
+            <QualityDashboardView
+              onNavigateToFilteredLibrary={(filterKey) => {
+                setQualityFilter(filterKey);
+                setActiveView('library');
+              }}
+            />
+          )}
 
-        {activeView === 'playlists' && (
-          <PlaylistsStudioView
-            tracks={tracks}
-            onOpenPlaylistInDj={(plTracks) => {
-              setDjPlaylistTracks(plTracks);
-              setActiveView('dj-mode');
-            }}
-          />
-        )}
+          {activeView === 'playlists' && (
+            <PlaylistsStudioView
+              tracks={tracks}
+              onOpenPlaylistInDj={(plTracks) => {
+                setDjPlaylistTracks(plTracks);
+                setActiveView('dj-mode');
+              }}
+            />
+          )}
 
-        {activeView === 'downloads' && (
-          <DownloadStudioView
-            tracks={tracks}
-            wsLastEvent={wsLastEvent}
-            onRefreshTracks={refreshTracks}
-          />
-        )}
+          {activeView === 'downloads' && (
+            <DownloadStudioView
+              tracks={tracks}
+              wsLastEvent={wsLastEvent}
+              onRefreshTracks={refreshTracks}
+            />
+          )}
 
-        {activeView === 'search' && (
-          <OmniSearchView
-            onLoadPreviewToDeck={handleLoadPreviewToDeck}
-            onTrackImported={refreshTracks}
-          />
-        )}
+          {activeView === 'search' && (
+            <OmniSearchView
+              onLoadPreviewToDeck={handleLoadPreviewToDeck}
+              onTrackImported={refreshTracks}
+            />
+          )}
 
-        {activeView === 'library' && (
-          <LibraryManagerView
-            tracks={tracks}
-            wsLastEvent={wsLastEvent}
-            qualityFilter={qualityFilter}
-            onClearQualityFilter={() => setQualityFilter('ALL')}
-            onRefreshTracks={refreshTracks}
-          />
-        )}
+          {activeView === 'library' && (
+            <LibraryManagerView
+              tracks={tracks}
+              wsLastEvent={wsLastEvent}
+              qualityFilter={qualityFilter}
+              onClearQualityFilter={() => setQualityFilter('ALL')}
+              onRefreshTracks={refreshTracks}
+            />
+          )}
 
-        {activeView === 'providers' && <ProvidersStatusView tracks={tracks} />}
-      </main>
-    </div>
+          {activeView === 'providers' && <ProvidersStatusView tracks={tracks} />}
+        </main>
+        <GlobalPlayer />
+      </div>
+    </PlayerProvider>
   );
 }
 

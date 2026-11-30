@@ -6,7 +6,9 @@ import {
   Gauge,
   GitCompare,
   Layers,
+  ListPlus,
   Loader2,
+  Play,
   Save,
   ShieldCheck,
   Sparkles,
@@ -14,6 +16,7 @@ import {
 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import { AbComparisonModal } from '../components/AbComparisonModal';
+import { useOptionalPlayer } from '../context/playerContextValue';
 import type { AbComparisonResponse, DuplicateGroup, UnifiedTrack } from '../types/music';
 import { getCamelotColor } from '../utils/camelot';
 
@@ -64,6 +67,7 @@ export const LibraryManagerView: React.FC<LibraryManagerViewProps> = ({
   const [showDuplicates, setShowDuplicates] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const player = useOptionalPlayer();
 
   const selected = useMemo(
     () => tracks.find((t) => t.id === selectedId) || tracks[0] || null,
@@ -366,6 +370,7 @@ export const LibraryManagerView: React.FC<LibraryManagerViewProps> = ({
                 <th className="py-2 px-2">BPM</th>
                 <th className="py-2 px-2">Camelot</th>
                 <th className="py-2 px-2">Status</th>
+                {player && <th className="py-2 px-2 text-right">Player</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-[#1A202C]">
@@ -408,6 +413,31 @@ export const LibraryManagerView: React.FC<LibraryManagerViewProps> = ({
                         {t.acoustid_id && <span className="text-amber-400">FP</span>}
                       </div>
                     </td>
+                    {player && (
+                      <td
+                        className="py-2 px-2 text-right whitespace-nowrap"
+                        onClick={(ev) => ev.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => void player.playTrack(t.id, { trackHint: t })}
+                          aria-label={`Reproduzir ${t.title}`}
+                          title="Reproduzir no Player Global"
+                          className="p-1 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 hover:bg-cyan-500/25 mr-1"
+                        >
+                          <Play className="w-3 h-3 fill-current" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void player.addToQueue([t.id])}
+                          aria-label={`Adicionar ${t.title} à fila`}
+                          title="Adicionar à fila"
+                          className="p-1 rounded bg-[#0B0D12] text-slate-300 border border-[#242C3D] hover:text-white"
+                        >
+                          <ListPlus className="w-3 h-3" />
+                        </button>
+                      </td>
+                    )}
                   </tr>
                 );
               })}

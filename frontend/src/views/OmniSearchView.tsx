@@ -1,9 +1,10 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
   FileText,
   Globe,
+  ListPlus,
   Loader2,
   Pause,
   Play,
@@ -12,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
+import { useOptionalPlayer } from '../context/playerContextValue';
 import type { DeckId, OmniSearchResult, UnifiedTrack } from '../types/music';
 
 interface OmniSearchViewProps {
@@ -44,6 +46,16 @@ export const OmniSearchView: React.FC<OmniSearchViewProps> = ({
   const [lyricsModal, setLyricsModal] = useState<OmniSearchResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const player = useOptionalPlayer();
+
+  useEffect(() => {
+    return () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.src = '';
+      }
+    };
+  }, []);
 
   const runSearch = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -89,6 +101,9 @@ export const OmniSearchView: React.FC<OmniSearchViewProps> = ({
       audio.pause();
       setPlayingPreviewId(null);
     } else {
+      if (player?.isPlaying) {
+        void player.pause();
+      }
       audio.src = item.preview_url;
       void audio.play();
       setPlayingPreviewId(item.id);
@@ -287,6 +302,25 @@ export const OmniSearchView: React.FC<OmniSearchViewProps> = ({
                       </button>
                     )}
                   </div>
+
+                  {isImported && item.local_track_id && player && (
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => void player.playTrack(item.local_track_id!)}
+                        className="px-2 py-1 rounded text-[11px] font-semibold bg-cyan-500/20 text-cyan-300 border border-cyan-500/35 hover:bg-cyan-500/30 inline-flex items-center gap-1"
+                      >
+                        <Play className="w-3 h-3 fill-current" /> Tocar Global
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void player.addToQueue([item.local_track_id!])}
+                        className="px-2 py-1 rounded text-[11px] bg-[#0B0D12] text-slate-300 border border-[#242C3D] hover:text-white inline-flex items-center gap-1"
+                      >
+                        <ListPlus className="w-3 h-3" /> Fila
+                      </button>
+                    </div>
+                  )}
 
                   {isImported ? (
                     <span className="px-2.5 py-1 rounded text-[11px] font-mono-tech bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 inline-flex items-center gap-1">
