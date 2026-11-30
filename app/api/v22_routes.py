@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from sqlmodel import Session, select
 
+from app.api.playback_routes import router as playback_router
 from app.api.v21_routes import download_studio
 from app.core.auth import require_admin, require_read_access
 from app.core.credentials import (
@@ -22,6 +23,7 @@ from app.core.models import AcquisitionRecord
 from app.engines.acquisition_engine import AcquisitionEngine
 from app.engines.download_studio import InvalidStateTransitionError
 from app.engines.music_search_engine import MusicSearchEngine
+from app.engines.playback_service import get_playback_service
 from app.engines.source_quality_comparator import SourceQualityComparator
 from app.sources.registry import MusicSourceRegistry
 
@@ -35,6 +37,7 @@ def _session_factory() -> Session:
 router = APIRouter(prefix="/api", tags=["OmniPlaylist 2.2 Discovery & Acquisition"])
 
 source_registry = MusicSourceRegistry()
+get_playback_service().capabilities_registry.source_registry = source_registry
 source_comparator = SourceQualityComparator()
 source_matcher = TrackMatcher()
 music_search_engine = MusicSearchEngine(
@@ -302,3 +305,6 @@ async def list_acquisition_records(
         "total": len(rows),
         "records": [r.model_dump(mode="json") for r in rows],
     }
+
+
+router.include_router(playback_router)

@@ -55,6 +55,7 @@ from app.engines.exporter import PlaylistExporter
 from app.engines.lyrics_engine import LyricsEngine
 from app.engines.metadata_enrichment import MetadataEnrichmentEngine
 from app.engines.musical_analysis import MusicalAnalysisEngine
+from app.engines.playback_service import get_playback_service
 from app.engines.technical_analysis import TechnicalAnalysisEngine
 from app.providers.acoustid import AcoustIDProvider
 from app.providers.deezer import DeezerProvider
@@ -305,13 +306,27 @@ def export_playlist(config: ExportConfig, session: Session = Depends(get_session
 
 
 @router.get("/audio/stream/{track_id}", dependencies=[Depends(require_read_access)])
-def stream_audio(track_id: int, request: Request, session: Session = Depends(get_session)):
-    """Stream validated local audio file from an OS-safe FD with optional HTTP Range support."""
+async def stream_audio(
+    track_id: int,
+    request: Request,
+    source_id: str | None = Query(default=None, max_length=80),
+    session: Session = Depends(get_session),
+):
+    """Stream validated local audio FD or SSRF-safe proxied remote audio source with HTTP Range."""
     track = session.get(UnifiedTrack, track_id)
     if not track:
         raise HTTPException(status_code=404, detail="Track not found")
-    if not track.local_path:
-        raise HTTPException(status_code=404, detail="Audio file not downloaded locally")
+
+    wants_local = source_id is None or source_id.strip().lower() == "local"
+    if not track.local_path or not wants_local:
+        if source_id is not None and source_id.strip().lower() == "local" and not track.local_path:
+            raise HTTPException(status_code=404, detail="Audio file not downloaded locally")
+        return await get_playback_service().stream_remote_source(
+            session,
+            track,
+            request,
+            source_id=source_id,
+        )
 
     allowed_dirs = get_settings().authorized_media_dirs()
     try:
