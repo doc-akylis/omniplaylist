@@ -12,6 +12,8 @@ from pydantic import BaseModel, Field
 
 from app.engines.playback.state import PlaybackErrorCategory, PlaybackState
 
+MAX_SESSION_ERRORS = 50
+
 
 class SessionCloseReason(StrEnum):
     """Explicit reason why a playback session ended."""
@@ -65,21 +67,27 @@ class PlaybackSession(BaseModel):
 class PlaybackSessionManager:
     """Thread-safe manager isolating sessions across actors and preventing cross-session contamination."""
 
-    def __init__(self, max_history: int = 100):
+    def __init__(self, max_history: int = 100, max_sessions: int = 200):
         self._lock = threading.RLock()
+        self._max_history = max(10, int(max_history))
+        self._max_sessions = max(self._max_history, int(max_sessions))
         self._sessions: dict[str, PlaybackSession] = {}
         self._active_by_actor: dict[str, str] = {}
-        self._closed_order: deque[str] = deque(maxlen=max(10, max_history))
+        self._closed_order: deque[str] = deque()
 
     def _snapshot(self, sess: PlaybackSession) -> PlaybackSession:
         return sess.model_copy(deep=True)
 
-    def _evict_if_needed(self, max_keep: int = 200) -> None:
-        while len(self._sessions) > max_keep and self._closed_order:
+    def _evict_if_needed(self, max_keep: int | None = None) -> int:
+        limit = self._max_sessions if max_keep is None else max(1, int(max_keep))
+        evicted = 0
+        while (len(self._closed_order) > self._max_history or len(self._sessions) > limit) and self._closed_order:
             oldest_id = self._closed_order.popleft()
             existing = self._sessions.get(oldest_id)
-            if existing and not existing.active:
+            if existing is not None and not existing.active:
                 self._sessions.pop(oldest_id, None)
+                evicted += 1
+        return evicted
 
     def create_session(
         self,
@@ -294,6 +302,8 @@ class PlaybackSessionManager:
                     attempt=attempt,
                 )
             )
+            if len(sess.errors) > MAX_SESSION_ERRORS:
+                del sess.errors[:-MAX_SESSION_ERRORS]
             if source_id and source_id not in sess.failed_source_ids and not recoverable:
                 sess.failed_source_ids.append(source_id)
             sess.last_activity_at = datetime.now(UTC)
@@ -341,3 +351,82 @@ class PlaybackSessionManager:
         out.sort(key=lambda s: s.started_at, reverse=True)
         return out
 
+    def is_owned_by(self, session_id: str, actor: str) -> bool:
+        """Return True iff session exists and belongs strictly to actor."""
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            return bool(sess is not None and sess.actor == actor)
+
+    def counts(self) -> dict[str, int]:
+        """Return thread-safe session capacity and active/closed counts."""
+        with self._lock:
+            total = len(self._sessions)
+            active = len(self._active_by_actor)
+            return {
+                "total_sessions": total,
+                "active_sessions": active,
+                "closed_sessions": max(0, total - active),
+                "max_sessions": self._max_sessions,
+                "max_history": self._max_history,
+            }
+
+    def cleanup_expired_sessions(
+        self,
+        *,
+        idle_ttl_seconds: float = 1800.0,
+        closed_ttl_seconds: float = 3600.0,
+        now: datetime | None = None,
+    ) -> dict[str, int]:
+        """Expire idle active sessions and purge aged closed sessions atomically."""
+        ref_now = now or datetime.now(UTC)
+        expired_active = 0
+        purged_closed = 0
+        with self._lock:
+            for sid, sess in list(self._sessions.items()):
+                if sess.active:
+                    idle_age = (ref_now - sess.last_activity_at).total_seconds()
+                    if idle_age >= idle_ttl_seconds:
+                        sess.active = False
+                        sess.ended_at = ref_now
+                        sess.last_activity_at = ref_now
+                        sess.close_reason = SessionCloseReason.EXPIRED
+                        sess.state = PlaybackState.IDLE
+                        if self._active_by_actor.get(sess.actor) == sid:
+                            self._active_by_actor.pop(sess.actor, None)
+                        self._closed_order.append(sid)
+                        expired_active += 1
+
+            for sid, sess in list(self._sessions.items()):
+                if not sess.active:
+                    closed_ref = sess.ended_at or sess.last_activity_at
+                    closed_age = (ref_now - closed_ref).total_seconds()
+                    if closed_age >= closed_ttl_seconds:
+                        self._sessions.pop(sid, None)
+                        purged_closed += 1
+
+            if purged_closed > 0:
+                self._closed_order = deque(sid for sid in self._closed_order if sid in self._sessions)
+            self._evict_if_needed()
+
+        return {"expired_active": expired_active, "purged_closed": purged_closed}
+
+    def close_all_active(
+        self, *, reason: SessionCloseReason = SessionCloseReason.USER_STOPPED
+    ) -> list[PlaybackSession]:
+        """Close every active session across all actors atomically for graceful shutdown."""
+        now = datetime.now(UTC)
+        closed_list: list[PlaybackSession] = []
+        with self._lock:
+            for sid in list(self._active_by_actor.values()):
+                sess = self._sessions.get(sid)
+                if sess is not None and sess.active:
+                    sess.active = False
+                    sess.ended_at = now
+                    sess.last_activity_at = now
+                    sess.close_reason = reason
+                    sess.state = PlaybackState.IDLE
+                    self._closed_order.append(sid)
+                    closed_list.append(self._snapshot(sess))
+            self._active_by_actor.clear()
+            self._evict_if_needed()
+        return closed_list

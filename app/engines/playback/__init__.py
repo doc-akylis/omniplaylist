@@ -1,7 +1,7 @@
 """Modular backend playback core engine package (OmniPlaylist 2.2 Stage 2)."""
 
 from app.engines.playback.engine import PlaybackEngine, get_playback_engine
-from app.engines.playback.events import PlaybackEvent, PlaybackEventEmitter, PlaybackEventType
+from app.engines.playback.events import PlaybackEvent, PlaybackEventEmitter, PlaybackEventType, PlaybackMetrics
 from app.engines.playback.queue import DuplicatePolicy, PlaybackQueue, QueueItem, QueueSnapshot, RepeatMode
 from app.engines.playback.recovery import (
     CircuitState,
@@ -44,6 +44,7 @@ __all__ = [
     "PlaybackEvent",
     "PlaybackEventEmitter",
     "PlaybackEventType",
+    "PlaybackMetrics",
     "PlaybackQueue",
     "PlaybackRecoveryManager",
     "PlaybackSession",
@@ -68,4 +69,3 @@ __all__ = [
     "get_playback_engine",
     "is_signed_url_expired",
 ]
-

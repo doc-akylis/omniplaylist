@@ -821,7 +821,11 @@ class PlaybackService:
             except (asyncio.CancelledError, GeneratorExit):
                 raise
             except httpx.TimeoutException:
+                self.circuit_breaker.record_failure(target.provider_id, PlaybackErrorCategory.TIMEOUT)
                 logger.warning("Mid-stream timeout for provider=%s", target.provider_id)
+            except httpx.HTTPError:
+                self.circuit_breaker.record_failure(target.provider_id, PlaybackErrorCategory.CONNECTION_INTERRUPTED)
+                logger.warning("Mid-stream connection error for provider=%s", target.provider_id)
             finally:
                 await resp.aclose()
                 await client.aclose()

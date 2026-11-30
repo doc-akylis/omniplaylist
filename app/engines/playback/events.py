@@ -11,6 +11,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
@@ -27,6 +28,19 @@ _SENSITIVE_KEY_TOKENS = (
     "cookie",
     "upstream_url",
     "client_id",
+)
+
+_SENSITIVE_URL_QUERY_MARKERS = (
+    "token=",
+    "client_id=",
+    "api_key=",
+    "apikey=",
+    "secret=",
+    "signature=",
+    "sig=",
+    "exp=",
+    "expires=",
+    "hdnea=",
 )
 
 
@@ -64,10 +78,27 @@ class PlaybackEvent(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
+def _redact_sensitive_url_string(value: str) -> str:
+    if "://" not in value or "?" not in value:
+        return value
+    low_val = value.lower()
+    if not any(marker in low_val for marker in _SENSITIVE_URL_QUERY_MARKERS):
+        return value
+    try:
+        parsed = urlparse(value.strip())
+    except ValueError:
+        return "[REDACTED_URL]"
+    if parsed.scheme and parsed.hostname:
+        return f"{parsed.scheme.lower()}://{parsed.hostname.lower()}/[REDACTED]"
+    return "[REDACTED_URL]"
+
+
 def _sanitize_value(key: str, value: Any) -> Any:
     low_key = key.lower()
     if any(tok in low_key for tok in _SENSITIVE_KEY_TOKENS):
         return "[REDACTED]"
+    if isinstance(value, str):
+        return _redact_sensitive_url_string(value)
     if isinstance(value, dict):
         return {str(k): _sanitize_value(str(k), v) for k, v in value.items()}
     if isinstance(value, list):
@@ -173,6 +204,57 @@ class PlaybackEventEmitter:
             self._history.clear()
 
 
+class PlaybackMetrics:
+    """Thread-safe lightweight in-memory counters for playback operations and failure categories."""
+
+    _COUNTER_KEYS = (
+        "play_requests",
+        "play_succeeded",
+        "play_failed",
+        "play_deduplicated",
+        "play_superseded",
+        "recoveries_attempted",
+        "recoveries_succeeded",
+        "recoveries_aborted",
+        "fallback_switches",
+        "stale_events_ignored",
+        "sessions_created",
+        "sessions_closed",
+        "history_events_recorded",
+    )
+
+    def __init__(self, max_categories: int = 64):
+        self._lock = threading.RLock()
+        self._max_categories = max(16, int(max_categories))
+        self._counters: dict[str, int] = dict.fromkeys(self._COUNTER_KEYS, 0)
+        self._errors_by_category: dict[str, int] = {}
+
+    def inc(self, name: str, delta: int = 1) -> None:
+        if delta == 0:
+            return
+        with self._lock:
+            self._counters[name] = self._counters.get(name, 0) + int(delta)
+
+    def record_error_category(self, category: str) -> None:
+        clean = (category or "unknown").strip().lower() or "unknown"
+        with self._lock:
+            if clean not in self._errors_by_category and len(self._errors_by_category) >= self._max_categories:
+                clean = "other"
+            self._errors_by_category[clean] = self._errors_by_category.get(clean, 0) + 1
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "counters": dict(self._counters),
+                "errors_by_category": dict(self._errors_by_category),
+            }
+
+    def reset(self) -> None:
+        with self._lock:
+            self._counters = dict.fromkeys(self._COUNTER_KEYS, 0)
+            self._errors_by_category.clear()
+
+
 def log_playback_diagnostic(
     *,
     request_id: str | None,
@@ -203,4 +285,3 @@ def log_playback_diagnostic(
         error_category or "-",
         detail or "-",
     )
-

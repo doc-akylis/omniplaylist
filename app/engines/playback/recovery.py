@@ -226,41 +226,91 @@ class ProviderCircuitBreaker:
         *,
         failure_threshold: int = 3,
         cooldown_seconds: float = 30.0,
+        max_providers: int = 128,
         clock: Callable[[], float] | None = None,
     ):
         self.failure_threshold = max(1, int(failure_threshold))
         self.cooldown_seconds = max(0.05, float(cooldown_seconds))
+        self.max_providers = max(16, int(max_providers))
         self._clock = clock or time.monotonic
         self._lock = threading.RLock()
         self._states: dict[str, dict[str, Any]] = {}
 
+    def _evict_oldest_provider_unlocked(self) -> None:
+        if len(self._states) < self.max_providers:
+            return
+        closed_candidates = [
+            (entry.get("last_touched_at", 0.0), pid)
+            for pid, entry in self._states.items()
+            if entry["state"] == CircuitState.CLOSED
+        ]
+        if closed_candidates:
+            _, victim = min(closed_candidates)
+        else:
+            _, victim = min((entry.get("last_touched_at", 0.0), pid) for pid, entry in self._states.items())
+        self._states.pop(victim, None)
+
     def _entry(self, provider_id: str) -> dict[str, Any]:
+        now = self._clock()
         entry = self._states.get(provider_id)
         if entry is None:
+            self._evict_oldest_provider_unlocked()
             entry = {
                 "state": CircuitState.CLOSED,
                 "consecutive_failures": 0,
                 "total_failures": 0,
                 "opened_at": None,
+                "half_open_probe_in_flight": False,
+                "last_touched_at": now,
                 "last_error_category": None,
                 "last_latency_ms": None,
                 "avg_latency_ms": None,
                 "success_count": 0,
             }
             self._states[provider_id] = entry
+        else:
+            entry["last_touched_at"] = now
         return entry
 
+    def _refresh_cooldown_unlocked(self, entry: dict[str, Any]) -> None:
+        if entry["state"] != CircuitState.OPEN:
+            return
+        opened_at = entry["opened_at"]
+        if opened_at is not None and (self._clock() - opened_at) >= self.cooldown_seconds:
+            entry["state"] = CircuitState.HALF_OPEN
+            entry["half_open_probe_in_flight"] = False
+
     def is_open(self, provider_id: str) -> bool:
-        """Return True while provider circuit is OPEN and cooldown has not elapsed."""
+        """Return True while provider circuit is OPEN or a HALF_OPEN probe is already in flight."""
         with self._lock:
             entry = self._entry(provider_id)
-            if entry["state"] != CircuitState.OPEN:
+            self._refresh_cooldown_unlocked(entry)
+            if entry["state"] == CircuitState.OPEN:
+                return True
+            if entry["state"] == CircuitState.HALF_OPEN and entry["half_open_probe_in_flight"]:
+                return True
+            return False
+
+    def try_acquire_probe(self, provider_id: str) -> bool:
+        """Allow at most one concurrent probe when HALF_OPEN; return True if request may proceed."""
+        with self._lock:
+            entry = self._entry(provider_id)
+            self._refresh_cooldown_unlocked(entry)
+            if entry["state"] == CircuitState.CLOSED:
+                return True
+            if entry["state"] == CircuitState.OPEN:
                 return False
-            opened_at = entry["opened_at"]
-            if opened_at is not None and (self._clock() - opened_at) >= self.cooldown_seconds:
-                entry["state"] = CircuitState.HALF_OPEN
+            if entry["half_open_probe_in_flight"]:
                 return False
+            entry["half_open_probe_in_flight"] = True
             return True
+
+    def release_probe(self, provider_id: str) -> None:
+        """Release an in-flight HALF_OPEN probe guard without changing failure/success counters."""
+        with self._lock:
+            entry = self._states.get(provider_id)
+            if entry is not None:
+                entry["half_open_probe_in_flight"] = False
 
     def record_latency(self, provider_id: str, latency_ms: float) -> None:
         with self._lock:
@@ -279,6 +329,7 @@ class ProviderCircuitBreaker:
             entry["state"] = CircuitState.CLOSED
             entry["consecutive_failures"] = 0
             entry["opened_at"] = None
+            entry["half_open_probe_in_flight"] = False
             entry["success_count"] += 1
             if latency_ms is not None:
                 self.record_latency(provider_id, latency_ms)
@@ -289,6 +340,7 @@ class ProviderCircuitBreaker:
             entry["consecutive_failures"] += 1
             entry["total_failures"] += 1
             entry["last_error_category"] = category.value
+            entry["half_open_probe_in_flight"] = False
             if entry["state"] == CircuitState.HALF_OPEN or entry["consecutive_failures"] >= self.failure_threshold:
                 entry["state"] = CircuitState.OPEN
                 entry["opened_at"] = self._clock()
@@ -296,10 +348,20 @@ class ProviderCircuitBreaker:
 
     def get_stats(self, provider_id: str) -> dict[str, Any]:
         with self._lock:
-            # Refresh OPEN -> HALF_OPEN if cooldown elapsed
-            self.is_open(provider_id)
             entry = self._entry(provider_id)
-            return {"provider_id": provider_id, **entry, "state": str(entry["state"].value)}
+            self._refresh_cooldown_unlocked(entry)
+            return {
+                "provider_id": provider_id,
+                "state": str(entry["state"].value),
+                "consecutive_failures": entry["consecutive_failures"],
+                "total_failures": entry["total_failures"],
+                "opened_at": entry["opened_at"],
+                "half_open_probe_in_flight": bool(entry["half_open_probe_in_flight"]),
+                "last_error_category": entry["last_error_category"],
+                "last_latency_ms": entry["last_latency_ms"],
+                "avg_latency_ms": entry["avg_latency_ms"],
+                "success_count": entry["success_count"],
+            }
 
     def get_all_stats(self) -> dict[str, dict[str, Any]]:
         with self._lock:

@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from sqlmodel import Session
@@ -15,9 +16,10 @@ from app.core.models import UnifiedTrack
 from app.engines.playback.events import (
     PlaybackEventEmitter,
     PlaybackEventType,
+    PlaybackMetrics,
     log_playback_diagnostic,
 )
-from app.engines.playback.queue import PlaybackQueue, QueueSnapshot
+from app.engines.playback.queue import DuplicatePolicy, PlaybackQueue, QueueSnapshot, RepeatMode
 from app.engines.playback.recovery import (
     PlaybackRecoveryManager,
     ProviderCircuitBreaker,
@@ -57,10 +59,12 @@ class _ActorPlaybackContext:
         self.lock = threading.RLock()
         self.same_source_retries: dict[str, int] = {}
         self.active_task: asyncio.Task[Any] | None = None
+        self.active_recovery_task: asyncio.Task[Any] | None = None
+        self.last_activity_monotonic: float = time.monotonic()
 
 
 class PlaybackEngine:
-    """Central decoupled backend playback coordinator."""
+    """Central decoupled backend playback coordinator (single-process in-memory engine)."""
 
     def __init__(
         self,
@@ -70,6 +74,7 @@ class PlaybackEngine:
         event_emitter: PlaybackEventEmitter | None = None,
         recovery_manager: PlaybackRecoveryManager | None = None,
         circuit_breaker: ProviderCircuitBreaker | None = None,
+        max_actors: int = 256,
     ):
         if playback_service is None:
             from app.engines.playback_service import get_playback_service
@@ -85,17 +90,85 @@ class PlaybackEngine:
         self.session_manager = session_manager or PlaybackSessionManager()
         self.events = event_emitter or PlaybackEventEmitter()
         self.recovery_manager = recovery_manager or PlaybackRecoveryManager()
+        self.metrics = PlaybackMetrics()
+        self._max_actors = max(8, int(max_actors))
         self._ctx_lock = threading.RLock()
         self._contexts: dict[str, _ActorPlaybackContext] = {}
+        self._shutdown_count = 0
+        self._last_shutdown_at: datetime | None = None
+
+    def _evict_idle_actor_unlocked(self) -> None:
+        if len(self._contexts) < self._max_actors:
+            return
+        idle_candidates: list[tuple[float, str]] = []
+        for actor_key, ctx in self._contexts.items():
+            if self.session_manager.get_active_session(actor_key) is not None:
+                continue
+            has_live_task = (ctx.active_task is not None and not ctx.active_task.done()) or (
+                ctx.active_recovery_task is not None and not ctx.active_recovery_task.done()
+            )
+            if has_live_task or ctx.state_machine.state != PlaybackState.IDLE:
+                continue
+            idle_candidates.append((ctx.last_activity_monotonic, actor_key))
+        if idle_candidates:
+            _, victim = min(idle_candidates)
+            self._contexts.pop(victim, None)
 
     def _get_context(self, actor: str) -> _ActorPlaybackContext:
         clean_actor = (actor or "local_loopback").strip() or "local_loopback"
+        now_mono = time.monotonic()
         with self._ctx_lock:
             ctx = self._contexts.get(clean_actor)
             if ctx is None:
+                self._evict_idle_actor_unlocked()
                 ctx = _ActorPlaybackContext(clean_actor)
                 self._contexts[clean_actor] = ctx
+            ctx.last_activity_monotonic = now_mono
             return ctx
+
+    @staticmethod
+    def _cancel_pending_tasks_unlocked(
+        ctx: _ActorPlaybackContext,
+        *,
+        exclude_task: asyncio.Task[Any] | None = None,
+    ) -> int:
+        cancelled = 0
+        for attr in ("active_task", "active_recovery_task"):
+            task = getattr(ctx, attr)
+            if task is not None and task is not exclude_task and not task.done():
+                task.cancel()
+                cancelled += 1
+            if task is not exclude_task:
+                setattr(ctx, attr, None)
+        return cancelled
+
+    @staticmethod
+    def _reset_state_to_idle_unlocked(
+        ctx: _ActorPlaybackContext,
+        *,
+        session_id: str | None,
+        request_id: str,
+        reason: str,
+        generation: int,
+    ) -> None:
+        cur_state = ctx.state_machine.state
+        if cur_state == PlaybackState.IDLE:
+            return
+        if cur_state != PlaybackState.STOPPING:
+            ctx.state_machine.transition(
+                PlaybackState.STOPPING,
+                session_id=session_id,
+                request_id=request_id,
+                reason=reason,
+                expected_generation=generation,
+            )
+        ctx.state_machine.transition(
+            PlaybackState.IDLE,
+            session_id=session_id,
+            request_id=request_id,
+            reason=f"idle:{reason}",
+            expected_generation=generation,
+        )
 
     def get_queue(self, actor: str) -> PlaybackQueue:
         return self._get_context(actor).queue
@@ -119,7 +192,12 @@ class PlaybackEngine:
             PlaybackEventType.QUEUE_UPDATED,
             session_id=active.session_id if active else None,
             track_id=snap.current_item.track_id if snap.current_item else None,
-            payload={"action": action, "total_items": snap.total_items, "repeat_mode": snap.repeat_mode.value},
+            payload={
+                "actor": actor,
+                "action": action,
+                "total_items": snap.total_items,
+                "repeat_mode": snap.repeat_mode.value,
+            },
         )
 
     @staticmethod
@@ -150,6 +228,7 @@ class PlaybackEngine:
         """Request playback for track_id with generation-based concurrency safety and deterministic selection."""
         req_id = request_id or uuid.uuid4().hex[:12]
         started_mono = time.monotonic()
+        self.metrics.inc("play_requests")
 
         track = db_session.get(UnifiedTrack, track_id)
         if track is None:
@@ -157,23 +236,22 @@ class PlaybackEngine:
 
         ctx = self._get_context(actor)
 
-        # Idempotent duplicate request check
-        existing = self.session_manager.find_idempotent_active_session(ctx.actor, track_id, idempotency_key)
-        if existing is not None:
-            return {
-                "accepted": True,
-                "deduplicated": True,
-                "superseded": False,
-                "state": ctx.state_machine.state.value,
-                "session": existing.model_dump(mode="json"),
-                "selection": None,
-            }
-
         with ctx.lock:
-            prev_task = ctx.active_task
+            # Atomic idempotent duplicate request check inside actor lock
+            existing = self.session_manager.find_idempotent_active_session(ctx.actor, track_id, idempotency_key)
+            if existing is not None:
+                self.metrics.inc("play_deduplicated")
+                return {
+                    "accepted": True,
+                    "deduplicated": True,
+                    "superseded": False,
+                    "state": ctx.state_machine.state.value,
+                    "session": existing.model_dump(mode="json"),
+                    "selection": None,
+                }
+
             cur_task = asyncio.current_task()
-            if prev_task is not None and prev_task is not cur_task and not prev_task.done():
-                prev_task.cancel()
+            self._cancel_pending_tasks_unlocked(ctx, exclude_task=cur_task)
             ctx.active_task = cur_task
 
             gen = ctx.state_machine.bump_generation()
@@ -204,6 +282,9 @@ class PlaybackEngine:
                 idempotency_key=idempotency_key,
                 previous_close_reason=SessionCloseReason.TRACK_CHANGED,
             )
+            self.metrics.inc("sessions_created")
+            if closed_prev is not None:
+                self.metrics.inc("sessions_closed")
 
             ctx.state_machine.transition(
                 PlaybackState.RESOLVING,
@@ -237,7 +318,7 @@ class PlaybackEngine:
             request_id=req_id,
             session_id=sess.session_id,
             track_id=track_id,
-            payload={"preferred_source_id": source_id, "preference": preference.value},
+            payload={"actor": ctx.actor, "preferred_source_id": source_id, "preference": preference.value},
         )
 
         try:
@@ -251,48 +332,75 @@ class PlaybackEngine:
                 preference=preference,
             )
         except asyncio.CancelledError:
-            if self.session_manager.is_session_current(sess.session_id, actor=ctx.actor, expected_generation=gen):
-                self.session_manager.close_session(
-                    sess.session_id,
-                    reason=SessionCloseReason.SUPERSEDED,
-                    final_state=PlaybackState.IDLE,
-                )
+            with ctx.lock:
+                if ctx.active_task is asyncio.current_task():
+                    ctx.active_task = None
+                if self.session_manager.is_session_current(sess.session_id, actor=ctx.actor, expected_generation=gen):
+                    self.session_manager.close_session(
+                        sess.session_id,
+                        reason=SessionCloseReason.SUPERSEDED,
+                        final_state=PlaybackState.IDLE,
+                    )
+                    self.metrics.inc("sessions_closed")
+                    self.metrics.inc("play_superseded")
+                    try:
+                        self._reset_state_to_idle_unlocked(
+                            ctx,
+                            session_id=sess.session_id,
+                            request_id=req_id,
+                            reason="cancelled_during_resolve",
+                            generation=gen,
+                        )
+                    except (StaleOperationError, Exception):
+                        pass
+                else:
+                    self.metrics.inc("play_superseded")
             raise
         except Exception as exc:
-            if not self.session_manager.is_session_current(sess.session_id, actor=ctx.actor, expected_generation=gen):
-                return {
-                    "accepted": False,
-                    "deduplicated": False,
-                    "superseded": True,
-                    "state": ctx.state_machine.state.value,
-                    "session": self.session_manager.get_session(sess.session_id).model_dump(mode="json")
-                    if self.session_manager.get_session(sess.session_id)
-                    else None,
-                    "selection": None,
-                }
-            cls_err = classify_failure(category=PlaybackErrorCategory.RESOLUTION_ERROR, exc=exc, message=str(exc))
-            self.session_manager.record_error(
-                sess.session_id,
-                category=cls_err.category,
-                message=cls_err.reason,
-                recoverable=False,
-            )
-            try:
-                ctx.state_machine.transition(
-                    PlaybackState.ERROR,
-                    session_id=sess.session_id,
-                    request_id=req_id,
-                    reason="resolution_exception",
-                    expected_generation=gen,
+            with ctx.lock:
+                if ctx.active_task is asyncio.current_task():
+                    ctx.active_task = None
+                if not self.session_manager.is_session_current(
+                    sess.session_id, actor=ctx.actor, expected_generation=gen
+                ):
+                    self.metrics.inc("play_superseded")
+                    self.metrics.inc("stale_events_ignored")
+                    cur_snap = self.session_manager.get_session(sess.session_id)
+                    return {
+                        "accepted": False,
+                        "deduplicated": False,
+                        "superseded": True,
+                        "state": ctx.state_machine.state.value,
+                        "session": cur_snap.model_dump(mode="json") if cur_snap else None,
+                        "selection": None,
+                    }
+                cls_err = classify_failure(category=PlaybackErrorCategory.RESOLUTION_ERROR, exc=exc, message=str(exc))
+                self.session_manager.record_error(
+                    sess.session_id,
+                    category=cls_err.category,
+                    message=cls_err.reason,
+                    recoverable=False,
                 )
-            except StaleOperationError:
-                return {
-                    "accepted": False,
-                    "deduplicated": False,
-                    "superseded": True,
-                    "state": ctx.state_machine.state.value,
-                }
-            self.session_manager.update_state(sess.session_id, PlaybackState.ERROR, expected_generation=gen)
+                try:
+                    ctx.state_machine.transition(
+                        PlaybackState.ERROR,
+                        session_id=sess.session_id,
+                        request_id=req_id,
+                        reason="resolution_exception",
+                        expected_generation=gen,
+                    )
+                except StaleOperationError:
+                    self.metrics.inc("play_superseded")
+                    self.metrics.inc("stale_events_ignored")
+                    return {
+                        "accepted": False,
+                        "deduplicated": False,
+                        "superseded": True,
+                        "state": ctx.state_machine.state.value,
+                    }
+                self.metrics.inc("play_failed")
+                self.metrics.record_error_category(cls_err.category.value)
+                self.session_manager.update_state(sess.session_id, PlaybackState.ERROR, expected_generation=gen)
             self.events.emit(
                 PlaybackEventType.PLAYBACK_FAILED,
                 request_id=req_id,
@@ -322,6 +430,10 @@ class PlaybackEngine:
                     reason=SessionCloseReason.SUPERSEDED,
                     final_state=PlaybackState.IDLE,
                 )
+                self.metrics.inc("play_superseded")
+                self.metrics.inc("stale_events_ignored")
+                if closed_stale is not None:
+                    self.metrics.inc("sessions_closed")
                 log_playback_diagnostic(
                     request_id=req_id,
                     session_id=sess.session_id,
@@ -358,6 +470,8 @@ class PlaybackEngine:
                     expected_generation=gen,
                 )
                 self.session_manager.update_state(sess.session_id, PlaybackState.ERROR, expected_generation=gen)
+                self.metrics.inc("play_failed")
+                self.metrics.record_error_category(err_cat.value)
                 self.events.emit(
                     PlaybackEventType.PLAYBACK_FAILED,
                     request_id=req_id,
@@ -415,6 +529,7 @@ class PlaybackEngine:
                 )
                 self.session_manager.update_state(sess.session_id, PlaybackState.PLAYING, expected_generation=gen)
                 final_state = PlaybackState.PLAYING
+            self.metrics.inc("play_succeeded")
 
         self.events.emit(
             PlaybackEventType.SOURCE_RESOLVED,
@@ -486,6 +601,7 @@ class PlaybackEngine:
             if not self.session_manager.is_session_current(
                 session_id, actor=actor, expected_generation=sess.generation
             ):
+                self.metrics.inc("stale_events_ignored")
                 return {
                     "applied": False,
                     "stale": True,
@@ -493,17 +609,28 @@ class PlaybackEngine:
                     "session": sess.model_dump(mode="json"),
                     "reason": "Evento ignorado porque a sessão já foi encerrada ou substituída.",
                 }
-            ctx.state_machine.transition(
-                target_state,
-                session_id=session_id,
-                request_id=req_id,
-                reason=reason,
-                expected_generation=ctx.state_machine.generation,
-            )
+            try:
+                ctx.state_machine.transition(
+                    target_state,
+                    session_id=session_id,
+                    request_id=req_id,
+                    reason=reason,
+                    expected_generation=sess.generation,
+                )
+            except StaleOperationError:
+                self.metrics.inc("stale_events_ignored")
+                latest = self.session_manager.get_session(session_id)
+                return {
+                    "applied": False,
+                    "stale": True,
+                    "state": ctx.state_machine.state.value,
+                    "session": latest.model_dump(mode="json") if latest else sess.model_dump(mode="json"),
+                    "reason": "Transição obsoleta ignorada porque outra geração já assumiu a sessão.",
+                }
             updated = self.session_manager.update_state(
                 session_id,
                 target_state,
-                expected_generation=ctx.state_machine.generation,
+                expected_generation=sess.generation,
             )
 
         self.events.emit(
@@ -574,40 +701,30 @@ class PlaybackEngine:
         """Stop active playback cleanly, cancel pending operations, and close the active session."""
         req_id = request_id or uuid.uuid4().hex[:12]
         ctx = self._get_context(actor)
-        active = self.session_manager.get_active_session(ctx.actor)
-
-        if session_id is not None:
-            target = self.session_manager.require_session_access(session_id, ctx.actor)
-            if not target.active or (active and active.session_id != target.session_id):
-                return {
-                    "stopped": False,
-                    "stale": True,
-                    "state": ctx.state_machine.state.value,
-                    "session": target.model_dump(mode="json"),
-                }
 
         with ctx.lock:
-            if ctx.active_task is not None and not ctx.active_task.done():
-                ctx.active_task.cancel()
-            ctx.active_task = None
+            active = self.session_manager.get_active_session(ctx.actor)
+
+            if session_id is not None:
+                target = self.session_manager.require_session_access(session_id, ctx.actor)
+                if not target.active or (active and active.session_id != target.session_id):
+                    self.metrics.inc("stale_events_ignored")
+                    return {
+                        "stopped": False,
+                        "stale": True,
+                        "state": ctx.state_machine.state.value,
+                        "session": target.model_dump(mode="json"),
+                    }
+
+            self._cancel_pending_tasks_unlocked(ctx)
             gen = ctx.state_machine.bump_generation()
-            cur_state = ctx.state_machine.state
-            if cur_state != PlaybackState.IDLE:
-                if cur_state != PlaybackState.STOPPING:
-                    ctx.state_machine.transition(
-                        PlaybackState.STOPPING,
-                        session_id=active.session_id if active else None,
-                        request_id=req_id,
-                        reason=reason.value,
-                        expected_generation=gen,
-                    )
-                ctx.state_machine.transition(
-                    PlaybackState.IDLE,
-                    session_id=active.session_id if active else None,
-                    request_id=req_id,
-                    reason=f"stopped:{reason.value}",
-                    expected_generation=gen,
-                )
+            self._reset_state_to_idle_unlocked(
+                ctx,
+                session_id=active.session_id if active else None,
+                request_id=req_id,
+                reason=reason.value,
+                generation=gen,
+            )
 
             closed: PlaybackSession | None = None
             if active is not None:
@@ -616,6 +733,8 @@ class PlaybackEngine:
                     reason=reason,
                     final_state=PlaybackState.IDLE,
                 )
+                if closed is not None:
+                    self.metrics.inc("sessions_closed")
 
         if closed is not None:
             self.events.emit(
@@ -660,6 +779,7 @@ class PlaybackEngine:
         req_id = request_id or uuid.uuid4().hex[:12]
         sess = self.session_manager.require_session_access(session_id, actor)
         if not self.session_manager.is_session_current(session_id, actor=actor):
+            self.metrics.inc("stale_events_ignored")
             return {
                 "stale": True,
                 "recorded": False,
@@ -694,6 +814,7 @@ class PlaybackEngine:
         )
         if hist_res.get("recorded"):
             self.session_manager.mark_history_recorded(session_id)
+            self.metrics.inc("history_events_recorded")
 
         if completed:
             self.events.emit(
@@ -707,6 +828,17 @@ class PlaybackEngine:
             )
 
         return {"stale": False, "session_id": session_id, **hist_res}
+
+    def _superseded_failure_result(self, ctx: _ActorPlaybackContext) -> dict[str, Any]:
+        self.metrics.inc("play_superseded")
+        self.metrics.inc("stale_events_ignored")
+        return {
+            "stale": True,
+            "superseded": True,
+            "recovered": False,
+            "action": "superseded",
+            "state": ctx.state_machine.state.value,
+        }
 
     async def handle_failure(
         self,
@@ -724,258 +856,450 @@ class PlaybackEngine:
     ) -> dict[str, Any]:
         """Classify failure, apply bounded retry/backoff or non-looping source fallback, or transition to ERROR."""
         req_id = request_id or uuid.uuid4().hex[:12]
-        sess = self.session_manager.require_session_access(session_id, actor)
         ctx = self._get_context(actor)
+        cur_task = asyncio.current_task()
 
-        if not self.session_manager.is_session_current(session_id, actor=actor):
-            return {
-                "stale": True,
-                "recovered": False,
-                "action": "ignored",
-                "state": ctx.state_machine.state.value,
-            }
+        with ctx.lock:
+            sess = self.session_manager.require_session_access(session_id, ctx.actor)
+            if not self.session_manager.is_session_current(session_id, actor=ctx.actor):
+                self.metrics.inc("stale_events_ignored")
+                return {
+                    "stale": True,
+                    "recovered": False,
+                    "action": "ignored",
+                    "state": ctx.state_machine.state.value,
+                }
+            ctx.active_recovery_task = cur_task
+            gen = sess.generation
+            cur_src_id = sess.source_id
+            cur_provider_id = sess.provider_id
+            same_retries = ctx.same_source_retries.get(cur_src_id or "_none", 0)
+            failed_ids_snapshot = list(sess.failed_source_ids)
+            recovery_attempts_snapshot = sess.recovery_attempts
+            track_id = sess.track_id
 
-        gen = sess.generation
-        cur_src_id = sess.source_id
-        cur_provider_id = sess.provider_id
-        cls_fail = classify_failure(
-            category=category,
-            status_code=status_code,
-            exc=exc,
-            retry_after_header=retry_after_header,
-            message=message,
-        )
-
-        if cls_fail.counts_toward_circuit_breaker and cur_provider_id:
-            self.circuit_breaker.record_failure(cur_provider_id, cls_fail.category)
-
-        same_retries = ctx.same_source_retries.get(cur_src_id or "_none", 0)
-        track = db_session.get(UnifiedTrack, sess.track_id)
-        fallback_ids: list[str] = []
-        selection: SourceSelectionDecision | None = None
-        if track is not None:
-            exclude = list(sess.failed_source_ids)
-            if cur_src_id and cur_src_id not in exclude:
-                exclude.append(cur_src_id)
-            selection = self.source_manager.select_sources(
-                db_session,
-                track,
-                exclude_source_ids=exclude,
+        try:
+            self.metrics.inc("recoveries_attempted")
+            cls_fail = classify_failure(
+                category=category,
+                status_code=status_code,
+                exc=exc,
+                retry_after_header=retry_after_header,
+                message=message,
             )
-            if selection.selected_source_id:
-                fallback_ids = [selection.selected_source_id, *selection.fallback_source_ids]
+            self.metrics.record_error_category(cls_fail.category.value)
 
-        action = self.recovery_manager.decide_recovery(
-            cls_fail,
-            current_source_id=cur_src_id,
-            same_source_retries=same_retries,
-            session_recovery_attempts=sess.recovery_attempts,
-            failed_source_ids=sess.failed_source_ids,
-            available_fallback_source_ids=fallback_ids,
-        )
+            if cls_fail.counts_toward_circuit_breaker and cur_provider_id:
+                self.circuit_breaker.record_failure(cur_provider_id, cls_fail.category)
 
-        self.session_manager.record_error(
-            session_id,
-            category=cls_fail.category,
-            message=cls_fail.reason,
-            provider_id=cur_provider_id,
-            source_id=cur_src_id,
-            recoverable=(action.action != "abort"),
-            attempt=sess.recovery_attempts + 1,
-        )
-
-        if action.action == "retry_same" and cur_src_id:
-            if ctx.state_machine.state in (
-                PlaybackState.READY,
-                PlaybackState.PLAYING,
-                PlaybackState.PAUSED,
-            ):
-                ctx.state_machine.transition(
-                    PlaybackState.BUFFERING,
-                    session_id=session_id,
-                    request_id=req_id,
-                    reason=f"retry_wait:{cls_fail.category.value}",
-                    expected_generation=gen,
+            track = db_session.get(UnifiedTrack, track_id)
+            fallback_ids: list[str] = []
+            selection: SourceSelectionDecision | None = None
+            if track is not None:
+                exclude = list(failed_ids_snapshot)
+                if cur_src_id and cur_src_id not in exclude:
+                    exclude.append(cur_src_id)
+                selection = self.source_manager.select_sources(
+                    db_session,
+                    track,
+                    exclude_source_ids=exclude,
                 )
-                self.session_manager.update_state(session_id, PlaybackState.BUFFERING, expected_generation=gen)
+                if selection.selected_source_id:
+                    fallback_ids = [selection.selected_source_id, *selection.fallback_source_ids]
 
-            if action.delay_seconds > 0:
-                await sleep_fn(action.delay_seconds)
+            action = self.recovery_manager.decide_recovery(
+                cls_fail,
+                current_source_id=cur_src_id,
+                same_source_retries=same_retries,
+                session_recovery_attempts=recovery_attempts_snapshot,
+                failed_source_ids=failed_ids_snapshot,
+                available_fallback_source_ids=fallback_ids,
+            )
 
-            # Revalidate concurrency guard after async sleep
-            if ctx.state_machine.generation != gen or not self.session_manager.is_session_current(
-                session_id, actor=ctx.actor, expected_generation=gen
-            ):
-                return {"stale": True, "superseded": True, "recovered": False, "action": "superseded"}
+            self.session_manager.record_error(
+                session_id,
+                category=cls_fail.category,
+                message=cls_fail.reason,
+                provider_id=cur_provider_id,
+                source_id=cur_src_id,
+                recoverable=(action.action != "abort"),
+                attempt=recovery_attempts_snapshot + 1,
+            )
 
+            if action.action == "retry_same" and cur_src_id:
+                with ctx.lock:
+                    if ctx.state_machine.generation != gen or not self.session_manager.is_session_current(
+                        session_id, actor=ctx.actor, expected_generation=gen
+                    ):
+                        return self._superseded_failure_result(ctx)
+                    if ctx.state_machine.state in (
+                        PlaybackState.READY,
+                        PlaybackState.PLAYING,
+                        PlaybackState.PAUSED,
+                    ):
+                        try:
+                            ctx.state_machine.transition(
+                                PlaybackState.BUFFERING,
+                                session_id=session_id,
+                                request_id=req_id,
+                                reason=f"retry_wait:{cls_fail.category.value}",
+                                expected_generation=gen,
+                            )
+                        except StaleOperationError:
+                            return self._superseded_failure_result(ctx)
+                        self.session_manager.update_state(session_id, PlaybackState.BUFFERING, expected_generation=gen)
+
+                if action.delay_seconds > 0:
+                    try:
+                        await sleep_fn(action.delay_seconds)
+                    except asyncio.CancelledError:
+                        with ctx.lock:
+                            if ctx.state_machine.generation != gen or not self.session_manager.is_session_current(
+                                session_id, actor=ctx.actor, expected_generation=gen
+                            ):
+                                return self._superseded_failure_result(ctx)
+                        raise
+
+                # Revalidate concurrency guard atomically inside ctx.lock after async sleep
+                with ctx.lock:
+                    if ctx.state_machine.generation != gen or not self.session_manager.is_session_current(
+                        session_id, actor=ctx.actor, expected_generation=gen
+                    ):
+                        return self._superseded_failure_result(ctx)
+                    ctx.same_source_retries[cur_src_id] = same_retries + 1
+                    self.session_manager.update_source(
+                        session_id,
+                        source_id=cur_src_id,
+                        provider_id=cur_provider_id,
+                        increment_recovery=True,
+                        expected_generation=gen,
+                    )
+                    try:
+                        ctx.state_machine.transition(
+                            PlaybackState.PLAYING,
+                            session_id=session_id,
+                            request_id=req_id,
+                            reason="retry_resumed",
+                            expected_generation=gen,
+                        )
+                    except StaleOperationError:
+                        return self._superseded_failure_result(ctx)
+                    self.session_manager.update_state(session_id, PlaybackState.PLAYING, expected_generation=gen)
+                    self.metrics.inc("recoveries_succeeded")
+
+                self.events.emit(
+                    PlaybackEventType.PLAYBACK_RECOVERED,
+                    request_id=req_id,
+                    session_id=session_id,
+                    track_id=track_id,
+                    provider_id=cur_provider_id,
+                    source_id=cur_src_id,
+                    payload={"strategy": "retry_same", "delay_seconds": action.delay_seconds},
+                )
+                updated = self.session_manager.get_session(session_id)
+                return {
+                    "stale": False,
+                    "recovered": True,
+                    "action": "retry_same",
+                    "delay_seconds": action.delay_seconds,
+                    "source_id": cur_src_id,
+                    "state": PlaybackState.PLAYING.value,
+                    "session": updated.model_dump(mode="json") if updated else None,
+                }
+
+            if action.action == "switch_source" and action.next_source_id and selection is not None:
+                next_meta = next(
+                    (c for c in selection.candidates_ranked if c.source_id == action.next_source_id),
+                    None,
+                )
+                next_pid = next_meta.provider_id if next_meta else None
+                next_stream_url = f"/api/audio/stream/{track_id}"
+                if action.next_source_id != "local":
+                    next_stream_url = f"/api/audio/stream/{track_id}?source_id={action.next_source_id}"
+
+                with ctx.lock:
+                    if ctx.state_machine.generation != gen or not self.session_manager.is_session_current(
+                        session_id, actor=ctx.actor, expected_generation=gen
+                    ):
+                        return self._superseded_failure_result(ctx)
+                    self.session_manager.mark_source_failed(session_id, cur_src_id)
+                    try:
+                        if ctx.state_machine.state in (
+                            PlaybackState.READY,
+                            PlaybackState.PLAYING,
+                            PlaybackState.PAUSED,
+                            PlaybackState.BUFFERING,
+                            PlaybackState.ERROR,
+                        ):
+                            ctx.state_machine.transition(
+                                PlaybackState.RESOLVING,
+                                session_id=session_id,
+                                request_id=req_id,
+                                reason=f"fallback_switch:{action.next_source_id}",
+                                expected_generation=gen,
+                            )
+                        self.session_manager.update_source(
+                            session_id,
+                            source_id=action.next_source_id,
+                            provider_id=next_pid,
+                            increment_recovery=True,
+                            expected_generation=gen,
+                        )
+                        ctx.state_machine.transition(
+                            PlaybackState.READY,
+                            session_id=session_id,
+                            request_id=req_id,
+                            reason="fallback_resolved",
+                            expected_generation=gen,
+                        )
+                        ctx.state_machine.transition(
+                            PlaybackState.PLAYING,
+                            session_id=session_id,
+                            request_id=req_id,
+                            reason="fallback_playing",
+                            expected_generation=gen,
+                        )
+                    except StaleOperationError:
+                        return self._superseded_failure_result(ctx)
+                    self.session_manager.update_state(session_id, PlaybackState.PLAYING, expected_generation=gen)
+                    self.metrics.inc("recoveries_succeeded")
+                    self.metrics.inc("fallback_switches")
+
+                self.events.emit(
+                    PlaybackEventType.SOURCE_CHANGED,
+                    request_id=req_id,
+                    session_id=session_id,
+                    track_id=track_id,
+                    provider_id=next_pid,
+                    source_id=action.next_source_id,
+                    payload={"previous_source_id": cur_src_id, "previous_provider_id": cur_provider_id},
+                )
+                self.events.emit(
+                    PlaybackEventType.PLAYBACK_RECOVERED,
+                    request_id=req_id,
+                    session_id=session_id,
+                    track_id=track_id,
+                    provider_id=next_pid,
+                    source_id=action.next_source_id,
+                    payload={"strategy": "switch_source", "stream_url": next_stream_url},
+                )
+                log_playback_diagnostic(
+                    request_id=req_id,
+                    session_id=session_id,
+                    track_id=track_id,
+                    provider=next_pid,
+                    source_id=action.next_source_id,
+                    operation="handle_failure",
+                    result="recovered_switch",
+                    attempts=recovery_attempts_snapshot + 1,
+                    error_category=cls_fail.category.value,
+                )
+                updated = self.session_manager.get_session(session_id)
+                return {
+                    "stale": False,
+                    "recovered": True,
+                    "action": "switch_source",
+                    "source_id": action.next_source_id,
+                    "provider_id": next_pid,
+                    "stream_url": next_stream_url,
+                    "state": PlaybackState.PLAYING.value,
+                    "session": updated.model_dump(mode="json") if updated else None,
+                }
+
+            # No recovery possible -> transition to ERROR cleanly
             with ctx.lock:
-                ctx.same_source_retries[cur_src_id] = same_retries + 1
-            self.session_manager.update_source(
-                session_id,
-                source_id=cur_src_id,
+                if ctx.state_machine.generation != gen or not self.session_manager.is_session_current(
+                    session_id, actor=ctx.actor, expected_generation=gen
+                ):
+                    return self._superseded_failure_result(ctx)
+                self.session_manager.mark_source_failed(session_id, cur_src_id)
+                try:
+                    if ctx.state_machine.state != PlaybackState.ERROR:
+                        ctx.state_machine.transition(
+                            PlaybackState.ERROR,
+                            session_id=session_id,
+                            request_id=req_id,
+                            reason=f"abort:{cls_fail.category.value}",
+                            expected_generation=gen,
+                        )
+                except StaleOperationError:
+                    return self._superseded_failure_result(ctx)
+                self.session_manager.update_state(session_id, PlaybackState.ERROR, expected_generation=gen)
+                self.metrics.inc("recoveries_aborted")
+
+            self.events.emit(
+                PlaybackEventType.PLAYBACK_FAILED,
+                request_id=req_id,
+                session_id=session_id,
+                track_id=track_id,
                 provider_id=cur_provider_id,
-                increment_recovery=True,
-                expected_generation=gen,
-            )
-            ctx.state_machine.transition(
-                PlaybackState.PLAYING,
-                session_id=session_id,
-                request_id=req_id,
-                reason="retry_resumed",
-                expected_generation=gen,
-            )
-            self.session_manager.update_state(session_id, PlaybackState.PLAYING, expected_generation=gen)
-            self.events.emit(
-                PlaybackEventType.PLAYBACK_RECOVERED,
-                request_id=req_id,
-                session_id=session_id,
-                track_id=sess.track_id,
-                provider_id=cur_provider_id,
                 source_id=cur_src_id,
-                payload={"strategy": "retry_same", "delay_seconds": action.delay_seconds},
-            )
-            updated = self.session_manager.get_session(session_id)
-            return {
-                "stale": False,
-                "recovered": True,
-                "action": "retry_same",
-                "delay_seconds": action.delay_seconds,
-                "source_id": cur_src_id,
-                "state": PlaybackState.PLAYING.value,
-                "session": updated.model_dump(mode="json") if updated else None,
-            }
-
-        if action.action == "switch_source" and action.next_source_id and selection is not None:
-            self.session_manager.mark_source_failed(session_id, cur_src_id)
-            next_meta = next(
-                (c for c in selection.candidates_ranked if c.source_id == action.next_source_id),
-                None,
-            )
-            next_pid = next_meta.provider_id if next_meta else None
-            next_stream_url = f"/api/audio/stream/{sess.track_id}"
-            if action.next_source_id != "local":
-                next_stream_url = f"/api/audio/stream/{sess.track_id}?source_id={action.next_source_id}"
-
-            if ctx.state_machine.state in (
-                PlaybackState.READY,
-                PlaybackState.PLAYING,
-                PlaybackState.PAUSED,
-                PlaybackState.BUFFERING,
-                PlaybackState.ERROR,
-            ):
-                ctx.state_machine.transition(
-                    PlaybackState.RESOLVING,
-                    session_id=session_id,
-                    request_id=req_id,
-                    reason=f"fallback_switch:{action.next_source_id}",
-                    expected_generation=gen,
-                )
-            self.session_manager.update_source(
-                session_id,
-                source_id=action.next_source_id,
-                provider_id=next_pid,
-                increment_recovery=True,
-                expected_generation=gen,
-            )
-            ctx.state_machine.transition(
-                PlaybackState.READY,
-                session_id=session_id,
-                request_id=req_id,
-                reason="fallback_resolved",
-                expected_generation=gen,
-            )
-            ctx.state_machine.transition(
-                PlaybackState.PLAYING,
-                session_id=session_id,
-                request_id=req_id,
-                reason="fallback_playing",
-                expected_generation=gen,
-            )
-            self.session_manager.update_state(session_id, PlaybackState.PLAYING, expected_generation=gen)
-
-            self.events.emit(
-                PlaybackEventType.SOURCE_CHANGED,
-                request_id=req_id,
-                session_id=session_id,
-                track_id=sess.track_id,
-                provider_id=next_pid,
-                source_id=action.next_source_id,
-                payload={"previous_source_id": cur_src_id, "previous_provider_id": cur_provider_id},
-            )
-            self.events.emit(
-                PlaybackEventType.PLAYBACK_RECOVERED,
-                request_id=req_id,
-                session_id=session_id,
-                track_id=sess.track_id,
-                provider_id=next_pid,
-                source_id=action.next_source_id,
-                payload={"strategy": "switch_source", "stream_url": next_stream_url},
+                payload={"category": cls_fail.category.value, "reason": action.reason},
             )
             log_playback_diagnostic(
                 request_id=req_id,
                 session_id=session_id,
-                track_id=sess.track_id,
-                provider=next_pid,
-                source_id=action.next_source_id,
+                track_id=track_id,
+                provider=cur_provider_id,
+                source_id=cur_src_id,
                 operation="handle_failure",
-                result="recovered_switch",
-                attempts=sess.recovery_attempts + 1,
+                result="failed",
+                attempts=recovery_attempts_snapshot + 1,
                 error_category=cls_fail.category.value,
+                detail=action.reason,
             )
             updated = self.session_manager.get_session(session_id)
             return {
                 "stale": False,
-                "recovered": True,
-                "action": "switch_source",
-                "source_id": action.next_source_id,
-                "provider_id": next_pid,
-                "stream_url": next_stream_url,
-                "state": PlaybackState.PLAYING.value,
+                "recovered": False,
+                "action": "abort",
+                "category": cls_fail.category.value,
+                "reason": action.reason,
+                "state": PlaybackState.ERROR.value,
                 "session": updated.model_dump(mode="json") if updated else None,
             }
+        finally:
+            with ctx.lock:
+                if ctx.active_recovery_task is cur_task:
+                    ctx.active_recovery_task = None
 
-        # No recovery possible -> transition to ERROR cleanly
-        self.session_manager.mark_source_failed(session_id, cur_src_id)
-        if ctx.state_machine.state != PlaybackState.ERROR:
-            ctx.state_machine.transition(
-                PlaybackState.ERROR,
-                session_id=session_id,
-                request_id=req_id,
-                reason=f"abort:{cls_fail.category.value}",
-                expected_generation=gen,
-            )
-        self.session_manager.update_state(session_id, PlaybackState.ERROR, expected_generation=gen)
-        self.events.emit(
-            PlaybackEventType.PLAYBACK_FAILED,
-            request_id=req_id,
-            session_id=session_id,
-            track_id=sess.track_id,
-            provider_id=cur_provider_id,
-            source_id=cur_src_id,
-            payload={"category": cls_fail.category.value, "reason": action.reason},
+    def queue_load_playlist(
+        self,
+        db_session: Session,
+        *,
+        actor: str,
+        playlist_id: int,
+        replace: bool = True,
+    ) -> QueueSnapshot:
+        """Load a library playlist into actor's independent queue without mutating the DB playlist."""
+        ctx = self._get_context(actor)
+        with ctx.lock:
+            snap = ctx.queue.load_from_playlist(db_session, playlist_id, replace=replace)
+        self._emit_queue_updated(ctx.actor, snap, action="load_playlist")
+        return snap
+
+    def queue_add(
+        self,
+        *,
+        actor: str,
+        track_ids: list[int],
+        duplicate_policy: DuplicatePolicy | None = None,
+    ) -> QueueSnapshot:
+        """Append track_ids to actor's queue through the engine."""
+        ctx = self._get_context(actor)
+        with ctx.lock:
+            snap = ctx.queue.add(track_ids, duplicate_policy=duplicate_policy)
+        self._emit_queue_updated(ctx.actor, snap, action="add")
+        return snap
+
+    def queue_play_next(
+        self,
+        *,
+        actor: str,
+        track_id: int,
+        duplicate_policy: DuplicatePolicy | None = None,
+    ) -> QueueSnapshot:
+        """Insert track_id immediately after current queue item."""
+        ctx = self._get_context(actor)
+        with ctx.lock:
+            snap = ctx.queue.play_next(track_id, duplicate_policy=duplicate_policy)
+        self._emit_queue_updated(ctx.actor, snap, action="play_next")
+        return snap
+
+    def queue_insert_priority(
+        self,
+        *,
+        actor: str,
+        track_id: int,
+        duplicate_policy: DuplicatePolicy | None = None,
+    ) -> QueueSnapshot:
+        """Insert a priority track into actor's queue."""
+        ctx = self._get_context(actor)
+        with ctx.lock:
+            snap = ctx.queue.insert_priority(track_id, duplicate_policy=duplicate_policy)
+        self._emit_queue_updated(ctx.actor, snap, action="insert_priority")
+        return snap
+
+    async def queue_play_now(
+        self,
+        db_session: Session,
+        *,
+        actor: str,
+        track_id: int,
+        source_id: str | None = None,
+        preference: QualityPreference = QualityPreference.LOSSLESS_FIRST,
+    ) -> dict[str, Any]:
+        """Validate track existence, insert at current queue slot, and start playback."""
+        if db_session.get(UnifiedTrack, track_id) is None:
+            raise LookupError(f"Faixa '{track_id}' não encontrada.")
+        ctx = self._get_context(actor)
+        with ctx.lock:
+            _item, snap = ctx.queue.play_now(track_id)
+        self._emit_queue_updated(ctx.actor, snap, action="play_now")
+        play_res = await self.request_play(
+            db_session,
+            actor=ctx.actor,
+            track_id=track_id,
+            source_id=source_id,
+            preference=preference,
+            request_origin="queue_play_now",
         )
-        log_playback_diagnostic(
-            request_id=req_id,
-            session_id=session_id,
-            track_id=sess.track_id,
-            provider=cur_provider_id,
-            source_id=cur_src_id,
-            operation="handle_failure",
-            result="failed",
-            attempts=sess.recovery_attempts + 1,
-            error_category=cls_fail.category.value,
-            detail=action.reason,
-        )
-        updated = self.session_manager.get_session(session_id)
-        return {
-            "stale": False,
-            "recovered": False,
-            "action": "abort",
-            "category": cls_fail.category.value,
-            "reason": action.reason,
-            "state": PlaybackState.ERROR.value,
-            "session": updated.model_dump(mode="json") if updated else None,
-        }
+        return {"queue": ctx.queue.snapshot().model_dump(mode="json"), "playback": play_res}
+
+    def queue_remove_item(self, *, actor: str, item_id: str) -> tuple[bool, QueueSnapshot]:
+        """Remove an item by item_id from actor's queue consistently."""
+        ctx = self._get_context(actor)
+        with ctx.lock:
+            removed, snap = ctx.queue.remove(item_id=item_id)
+        if removed:
+            self._emit_queue_updated(ctx.actor, snap, action="remove")
+        return removed, snap
+
+    def queue_reorder(
+        self,
+        *,
+        actor: str,
+        from_index: int | None = None,
+        to_index: int | None = None,
+        ordered_track_ids: list[int] | None = None,
+    ) -> QueueSnapshot:
+        """Reorder actor's queue by ordered_track_ids or index pair."""
+        ctx = self._get_context(actor)
+        with ctx.lock:
+            if ordered_track_ids is not None:
+                snap = ctx.queue.apply_ordered_track_ids(ordered_track_ids)
+            elif from_index is not None and to_index is not None:
+                snap = ctx.queue.reorder(from_index, to_index)
+            else:
+                raise ValueError("Informe 'from_index' e 'to_index' ou 'ordered_track_ids'.")
+        self._emit_queue_updated(ctx.actor, snap, action="reorder")
+        return snap
+
+    def queue_set_shuffle(self, *, actor: str, enabled: bool, seed: int | None = None) -> QueueSnapshot:
+        """Toggle shuffle on actor's queue."""
+        ctx = self._get_context(actor)
+        with ctx.lock:
+            snap = ctx.queue.set_shuffle(enabled, seed=seed)
+        self._emit_queue_updated(ctx.actor, snap, action="shuffle")
+        return snap
+
+    def queue_set_repeat_mode(self, *, actor: str, repeat_mode: RepeatMode) -> QueueSnapshot:
+        """Update repeat mode on actor's queue."""
+        ctx = self._get_context(actor)
+        with ctx.lock:
+            snap = ctx.queue.set_repeat_mode(repeat_mode)
+        self._emit_queue_updated(ctx.actor, snap, action="repeat")
+        return snap
+
+    def queue_clear(self, *, actor: str, stop_playback: bool = False) -> QueueSnapshot:
+        """Clear actor's queue cleanly, optionally stopping active playback."""
+        ctx = self._get_context(actor)
+        with ctx.lock:
+            snap = ctx.queue.clear()
+        self._emit_queue_updated(ctx.actor, snap, action="clear")
+        if stop_playback:
+            self.stop(actor=ctx.actor, reason=SessionCloseReason.USER_STOPPED)
+        return snap
 
     async def next_track(
         self,
@@ -987,8 +1311,10 @@ class PlaybackEngine:
     ) -> dict[str, Any]:
         """Advance actor's independent queue and start playing the resulting track if present."""
         ctx = self._get_context(actor)
-        item = ctx.queue.next_item(force_advance=force_advance)
-        self._emit_queue_updated(ctx.actor, ctx.queue.snapshot(), action="next")
+        with ctx.lock:
+            item = ctx.queue.next_item(force_advance=force_advance)
+            snap = ctx.queue.snapshot()
+        self._emit_queue_updated(ctx.actor, snap, action="next")
         if item is None:
             stop_res = self.stop(actor=ctx.actor, reason=SessionCloseReason.COMPLETED)
             return {"has_track": False, "queue": ctx.queue.snapshot().model_dump(mode="json"), "stop": stop_res}
@@ -1011,8 +1337,10 @@ class PlaybackEngine:
     ) -> dict[str, Any]:
         """Step backward in actor's independent queue and start playing the resulting track if present."""
         ctx = self._get_context(actor)
-        item = ctx.queue.previous_item(force_retreat=force_retreat)
-        self._emit_queue_updated(ctx.actor, ctx.queue.snapshot(), action="previous")
+        with ctx.lock:
+            item = ctx.queue.previous_item(force_retreat=force_retreat)
+            snap = ctx.queue.snapshot()
+        self._emit_queue_updated(ctx.actor, snap, action="previous")
         if item is None:
             return {"has_track": False, "queue": ctx.queue.snapshot().model_dump(mode="json")}
         play_res = await self.request_play(
@@ -1023,6 +1351,189 @@ class PlaybackEngine:
             request_origin="queue_previous",
         )
         return {"has_track": True, "queue": ctx.queue.snapshot().model_dump(mode="json"), **play_res}
+
+    def cleanup_inactive(
+        self,
+        *,
+        idle_ttl_seconds: float = 1800.0,
+        closed_session_ttl_seconds: float = 3600.0,
+    ) -> dict[str, int]:
+        """Expire idle sessions, align orphaned state machines to IDLE, and prune inactive actor contexts."""
+        session_cleanup = self.session_manager.cleanup_expired_sessions(
+            idle_ttl_seconds=idle_ttl_seconds,
+            closed_ttl_seconds=closed_session_ttl_seconds,
+        )
+        now_mono = time.monotonic()
+        reset_actors = 0
+        evicted_actors = 0
+
+        with self._ctx_lock:
+            items = list(self._contexts.items())
+
+        for actor_key, ctx in items:
+            with ctx.lock:
+                has_active = self.session_manager.get_active_session(actor_key) is not None
+                has_live_task = (ctx.active_task is not None and not ctx.active_task.done()) or (
+                    ctx.active_recovery_task is not None and not ctx.active_recovery_task.done()
+                )
+                if not has_active and not has_live_task and ctx.state_machine.state != PlaybackState.IDLE:
+                    gen = ctx.state_machine.bump_generation()
+                    self._reset_state_to_idle_unlocked(
+                        ctx,
+                        session_id=None,
+                        request_id="cleanup",
+                        reason="idle_ttl_expired",
+                        generation=gen,
+                    )
+                    reset_actors += 1
+
+        with self._ctx_lock:
+            for actor_key, ctx in list(self._contexts.items()):
+                if self.session_manager.get_active_session(actor_key) is not None:
+                    continue
+                has_live_task = (ctx.active_task is not None and not ctx.active_task.done()) or (
+                    ctx.active_recovery_task is not None and not ctx.active_recovery_task.done()
+                )
+                if (
+                    not has_live_task
+                    and ctx.state_machine.state == PlaybackState.IDLE
+                    and (now_mono - ctx.last_activity_monotonic) >= idle_ttl_seconds
+                ):
+                    self._contexts.pop(actor_key, None)
+                    evicted_actors += 1
+
+        return {
+            **session_cleanup,
+            "reset_actors": reset_actors,
+            "evicted_actors": evicted_actors,
+        }
+
+    def shutdown(self, *, reason: SessionCloseReason = SessionCloseReason.USER_STOPPED) -> dict[str, Any]:
+        """Cancel pending tasks, close active sessions cleanly, and reset engine state for shutdown."""
+        req_id = f"shutdown_{uuid.uuid4().hex[:8]}"
+        cancelled_tasks = 0
+        reset_actors = 0
+        closed_sessions: list[PlaybackSession] = []
+
+        with self._ctx_lock:
+            actor_entries = list(self._contexts.items())
+
+        for actor_key, ctx in actor_entries:
+            with ctx.lock:
+                cancelled_tasks += self._cancel_pending_tasks_unlocked(ctx)
+                ctx.same_source_retries.clear()
+                active = self.session_manager.get_active_session(actor_key)
+                gen = ctx.state_machine.bump_generation()
+                if ctx.state_machine.state != PlaybackState.IDLE:
+                    self._reset_state_to_idle_unlocked(
+                        ctx,
+                        session_id=active.session_id if active else None,
+                        request_id=req_id,
+                        reason=f"shutdown:{reason.value}",
+                        generation=gen,
+                    )
+                    reset_actors += 1
+                if active is not None:
+                    closed = self.session_manager.close_session(
+                        active.session_id,
+                        reason=reason,
+                        final_state=PlaybackState.IDLE,
+                    )
+                    if closed is not None:
+                        self.metrics.inc("sessions_closed")
+                        closed_sessions.append(closed)
+
+        stray_closed = self.session_manager.close_all_active(reason=reason)
+        if stray_closed:
+            self.metrics.inc("sessions_closed", delta=len(stray_closed))
+            closed_sessions.extend(stray_closed)
+
+        for closed in closed_sessions:
+            self.events.emit(
+                PlaybackEventType.PLAYBACK_STOPPED,
+                request_id=req_id,
+                session_id=closed.session_id,
+                track_id=closed.track_id,
+                provider_id=closed.provider_id,
+                source_id=closed.source_id,
+                payload={"close_reason": reason.value, "shutdown": True},
+            )
+            self.events.emit(
+                PlaybackEventType.SESSION_CLOSED,
+                request_id=req_id,
+                session_id=closed.session_id,
+                track_id=closed.track_id,
+                provider_id=closed.provider_id,
+                source_id=closed.source_id,
+                payload={"close_reason": reason.value, "shutdown": True},
+            )
+
+        self._shutdown_count += 1
+        self._last_shutdown_at = datetime.now(UTC)
+        log_playback_diagnostic(
+            request_id=req_id,
+            session_id=None,
+            track_id=None,
+            provider=None,
+            source_id=None,
+            operation="engine_shutdown",
+            result="completed",
+            detail=(
+                f"closed_sessions={len(closed_sessions)} cancelled_tasks={cancelled_tasks} reset_actors={reset_actors}"
+            ),
+        )
+        return {
+            "shutdown": True,
+            "closed_sessions": len(closed_sessions),
+            "cancelled_tasks": cancelled_tasks,
+            "reset_actors": reset_actors,
+        }
+
+    def get_diagnostics_snapshot(self, actor: str) -> dict[str, Any]:
+        """Return secret-free runtime diagnostics, metrics, provider stats, and actor-isolated events."""
+        ctx = self._get_context(actor)
+        with self._ctx_lock:
+            actors_count = len(self._contexts)
+
+        filtered_events: list[dict[str, Any]] = []
+        for ev in self.events.recent_events(limit=100):
+            if ev.session_id is not None:
+                if self.session_manager.is_owned_by(ev.session_id, ctx.actor):
+                    filtered_events.append(ev.model_dump(mode="json"))
+            elif ev.payload.get("actor") == ctx.actor:
+                filtered_events.append(ev.model_dump(mode="json"))
+
+        return {
+            "architecture_mode": "single_process_in_memory",
+            "persistence_boundary": {
+                "transient_in_memory": [
+                    "playback_state_machine",
+                    "playback_sessions",
+                    "playback_queue",
+                    "provider_circuit_breakers",
+                    "playback_metrics",
+                    "playback_events_ring_buffer",
+                ],
+                "persisted_sqlite": [
+                    "UnifiedTrack.play_count",
+                    "UnifiedTrack.last_played_at",
+                    "UserHistory",
+                    "AudioProvenance",
+                    "Playlist",
+                ],
+            },
+            "actor_state": self.get_state_snapshot(ctx.actor),
+            "runtime": {
+                "actors_count": actors_count,
+                "max_actors": self._max_actors,
+                "sessions": self.session_manager.counts(),
+                "shutdown_count": self._shutdown_count,
+                "last_shutdown_at": self._last_shutdown_at.isoformat() if self._last_shutdown_at else None,
+            },
+            "metrics": self.metrics.snapshot(),
+            "providers": self.circuit_breaker.get_all_stats(),
+            "recent_events": filtered_events[-25:],
+        }
 
 
 _DEFAULT_PLAYBACK_ENGINE: PlaybackEngine | None = None
