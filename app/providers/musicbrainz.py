@@ -1,10 +1,21 @@
+import logging
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
 from app.core.security import build_safe_async_client
+from app.providers.errors import (
+    ProviderError,
+    ProviderRateLimitError,
+    ProviderUpstreamError,
+    check_http_status,
+    safe_parse_json,
+    sanitize_provider_error,
+)
 from app.providers.rate_limiter import AsyncRateLimiter
+
+logger = logging.getLogger("omniplaylist.providers.musicbrainz")
 
 
 @dataclass
@@ -16,6 +27,7 @@ class MusicBrainzMatch:
     title: str | None = None
     artist: str | None = None
     album: str | None = None
+    duration_ms: int | None = None
     release_id: str | None = None
     release_year: int | None = None
     hd_cover_url: str | None = None
@@ -82,12 +94,21 @@ class MusicBrainzProvider:
             if release_year is None:
                 release_year = self._parse_year(releases[0].get("date"))
 
+        raw_len = rec.get("length")
+        duration_ms = None
+        if raw_len:
+            try:
+                duration_ms = int(raw_len)
+            except (ValueError, TypeError):
+                pass
+
         return MusicBrainzMatch(
             recording_id=recording_id,
             isrc=isrc,
             title=rec.get("title"),
             artist=artist_name,
             album=album_title,
+            duration_ms=duration_ms,
             release_id=release_id,
             release_year=release_year,
         )
@@ -150,9 +171,16 @@ class MusicBrainzProvider:
                 print(f"[MusicBrainzProvider] Search error ({artist} - {title}): {e}")
         return None
 
-    async def search_recordings(self, query_text: str, limit: int = 8) -> list[MusicBrainzMatch]:
+    async def search_recordings(
+        self,
+        query_text: str,
+        limit: int = 8,
+        *,
+        offset: int = 0,
+        raise_on_error: bool = False,
+    ) -> list[MusicBrainzMatch]:
         """Search recordings by free-text query or ISRC via MusicBrainz WS2."""
-        clean = query_text.strip()
+        clean = (query_text or "").strip()
         if not clean:
             return []
 
@@ -161,22 +189,128 @@ class MusicBrainzProvider:
             try:
                 resp = await client.get(
                     f"{self.BASE_URL}/recording",
-                    params={"query": clean, "fmt": "json", "limit": limit},
+                    params={"query": clean, "fmt": "json", "limit": limit, "offset": max(0, int(offset))},
                 )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    recordings = data.get("recordings") or []
-                    matches: list[MusicBrainzMatch] = []
-                    for rec in recordings[:limit]:
-                        m = self._extract_from_recording(rec)
-                        if m.release_id:
-                            # Direct Cover Art Archive front-500 image URL pattern (avoids N extra requests)
-                            m.hd_cover_url = f"{self.CAA_URL}/release/{m.release_id}/front-500"
-                        matches.append(m)
-                    return matches
-            except Exception as e:
-                print(f"[MusicBrainzProvider] Free-text search error ({clean}): {e}")
+                check_http_status(resp, "musicbrainz")
+                data = safe_parse_json(resp, "musicbrainz")
+                recordings = data.get("recordings") or [] if isinstance(data, dict) else []
+                matches: list[MusicBrainzMatch] = []
+                for rec in recordings[:limit]:
+                    if not isinstance(rec, dict):
+                        continue
+                    m = self._extract_from_recording(rec)
+                    if m.release_id:
+                        # Direct Cover Art Archive front-500 image URL pattern (avoids N extra requests)
+                        m.hd_cover_url = f"{self.CAA_URL}/release/{m.release_id}/front-500"
+                    matches.append(m)
+                return matches
+            except ProviderError:
+                if raise_on_error:
+                    raise
+            except Exception as exc:
+                logger.warning("MusicBrainz free-text search error (%r): %s", clean, sanitize_provider_error(exc))
+                if raise_on_error:
+                    raise ProviderUpstreamError(str(exc), provider_id="musicbrainz") from exc
         return []
+
+    async def search_artists(
+        self,
+        query: str,
+        limit: int = 10,
+        *,
+        offset: int = 0,
+        raise_on_error: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Search artists via MusicBrainz WS2."""
+        clean = (query or "").strip()
+        if not clean:
+            return []
+        async with self._build_client() as client:
+            await self._rate_limiter.acquire()
+            try:
+                resp = await client.get(
+                    f"{self.BASE_URL}/artist",
+                    params={"query": clean, "fmt": "json", "limit": limit, "offset": max(0, int(offset))},
+                )
+                check_http_status(resp, "musicbrainz")
+                data = safe_parse_json(resp, "musicbrainz")
+                artists = data.get("artists") or [] if isinstance(data, dict) else []
+                return [
+                    {
+                        "id": str(a.get("id") or ""),
+                        "name": a.get("name"),
+                        "country": a.get("country"),
+                        "disambiguation": a.get("disambiguation"),
+                    }
+                    for a in artists[:limit]
+                    if isinstance(a, dict)
+                ]
+            except ProviderError:
+                if raise_on_error:
+                    raise
+            except Exception as exc:
+                logger.warning("MusicBrainz artist search error: %s", sanitize_provider_error(exc))
+                if raise_on_error:
+                    raise ProviderUpstreamError(str(exc), provider_id="musicbrainz") from exc
+        return []
+
+    async def search_albums(
+        self,
+        query: str,
+        limit: int = 10,
+        *,
+        offset: int = 0,
+        raise_on_error: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Search releases/albums via MusicBrainz WS2."""
+        clean = (query or "").strip()
+        if not clean:
+            return []
+        async with self._build_client() as client:
+            await self._rate_limiter.acquire()
+            try:
+                resp = await client.get(
+                    f"{self.BASE_URL}/release",
+                    params={"query": clean, "fmt": "json", "limit": limit, "offset": max(0, int(offset))},
+                )
+                check_http_status(resp, "musicbrainz")
+                data = safe_parse_json(resp, "musicbrainz")
+                releases = data.get("releases") or [] if isinstance(data, dict) else []
+                return [
+                    {
+                        "id": str(r.get("id") or ""),
+                        "title": r.get("title"),
+                        "date": r.get("date"),
+                        "country": r.get("country"),
+                    }
+                    for r in releases[:limit]
+                    if isinstance(r, dict)
+                ]
+            except ProviderError:
+                if raise_on_error:
+                    raise
+            except Exception as exc:
+                logger.warning("MusicBrainz album search error: %s", sanitize_provider_error(exc))
+                if raise_on_error:
+                    raise ProviderUpstreamError(str(exc), provider_id="musicbrainz") from exc
+        return []
+
+    async def health_probe(self) -> dict[str, Any]:
+        """Run a lightweight live probe against MusicBrainz WS2."""
+        try:
+            async with self._build_client() as client:
+                await self._rate_limiter.acquire()
+                r = await client.get(
+                    f"{self.BASE_URL}/recording",
+                    params={"query": "test", "fmt": "json", "limit": 1},
+                )
+                check_http_status(r, "musicbrainz")
+                safe_parse_json(r, "musicbrainz")
+                return {"ok": True, "status": "active", "detail": "MusicBrainz WS2 ativo (1 req/s + User-Agent)"}
+        except ProviderRateLimitError as exc:
+            return {"ok": False, "status": "rate_limited", "detail": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "status": "unreachable", "detail": sanitize_provider_error(exc)}
 
     async def fetch_cover_art(self, release_id: str) -> str | None:
         """Fetch HD cover art URL from Cover Art Archive for a MusicBrainz release ID."""

@@ -14,6 +14,11 @@ from app.sources.base import (
     ProviderAdapter,
     ProviderCapabilities,
     ProviderCategory,
+    ProviderError,
+    ProviderRateLimitError,
+    check_http_status,
+    safe_parse_json,
+    sanitize_provider_error,
 )
 
 
@@ -97,7 +102,7 @@ class InternetArchiveAdapter(ProviderAdapter):
         return formats
 
     async def search_tracks(
-        self, query: str, limit: int = 8, search_type: str = "track"
+        self, query: str, limit: int = 8, search_type: str = "track", offset: int = 0
     ) -> list[NormalizedTrackResult]:
         clean = query.strip()
         if not clean:
@@ -109,7 +114,11 @@ class InternetArchiveAdapter(ProviderAdapter):
             q_expr = f"mediatype:audio AND collection:etree AND ({clean})"
         elif search_type == "album":
             q_expr = f"mediatype:audio AND title:({clean})"
+        elif search_type == "artist":
+            q_expr = f"mediatype:audio AND creator:({clean})"
 
+        rows = min(max(1, int(limit)), 10)
+        page = (max(0, int(offset)) // rows) + 1
         results: list[NormalizedTrackResult] = []
         async with self._build_client() as client:
             resp = await client.get(
@@ -117,18 +126,21 @@ class InternetArchiveAdapter(ProviderAdapter):
                 params={
                     "q": q_expr,
                     "fl[]": ["identifier", "title", "creator", "date", "licenseurl"],
-                    "rows": min(limit, 8),
+                    "rows": rows,
+                    "page": page,
                     "output": "json",
                 },
             )
-            if resp.status_code != 200:
-                return []
-            docs = ((resp.json().get("response") or {}).get("docs")) or []
+            check_http_status(resp, self.provider_id)
+            data = safe_parse_json(resp, self.provider_id)
+            docs = ((data.get("response") or {}).get("docs")) or [] if isinstance(data, dict) else []
             for doc in docs[: min(limit, 5)]:
+                if not isinstance(doc, dict):
+                    continue
                 ident = doc.get("identifier")
                 if not ident:
                     continue
-                detail = await self._fetch_item(client, ident, doc)
+                detail = await self._fetch_item(client, str(ident), doc)
                 if detail:
                     results.append(detail)
         return results
@@ -138,9 +150,12 @@ class InternetArchiveAdapter(ProviderAdapter):
     ) -> NormalizedTrackResult | None:
         await self._rate_limiter.acquire()
         resp = await client.get(f"{self.META_URL}/{identifier}")
-        if resp.status_code != 200:
+        if resp.status_code == 404:
             return None
-        payload = resp.json()
+        check_http_status(resp, self.provider_id)
+        payload = safe_parse_json(resp, self.provider_id)
+        if not isinstance(payload, dict):
+            return None
         meta = {**(summary_doc or {}), **(payload.get("metadata") or {})}
         files = payload.get("files") or []
         formats = self._parse_audio_formats(identifier, files)
@@ -163,15 +178,22 @@ class InternetArchiveAdapter(ProviderAdapter):
         if len(date_val) >= 4 and date_val[:4].isdigit():
             year = int(date_val[:4])
 
-        # Compute duration from first audio file metadata if present
+        # Compute duration and sample rate from file metadata only if explicitly present
         dur_ms = None
+        sr_hz = None
         for f in files:
-            if f.get("length"):
+            if dur_ms is None and f.get("length"):
                 try:
                     dur_ms = int(float(f["length"]) * 1000)
-                    break
                 except (ValueError, TypeError):
                     pass
+            if sr_hz is None and f.get("sample_rate"):
+                try:
+                    sr_hz = int(float(f["sample_rate"]))
+                except (ValueError, TypeError):
+                    pass
+            if dur_ms is not None and sr_hz is not None:
+                break
 
         origin_cls = "LOSSLESS_SOURCE" if (best.is_lossless and not best.is_derivative) else "LOSSY_SOURCE"
         return NormalizedTrackResult(
@@ -200,11 +222,46 @@ class InternetArchiveAdapter(ProviderAdapter):
             formats=formats,
             declared_codec=best.codec,
             declared_bitrate_kbps=best.bitrate_kbps,
+            declared_sample_rate_hz=sr_hz,
             origin_classification=origin_cls,
             suspected_transcode=False,
             license_info=str(license_url) if license_url else "Internet Archive Public Audio",
             raw_metadata={"identifier": identifier, "file_count": len(formats)},
         )
+
+    async def search_artists(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        clean = query.strip()
+        if not clean:
+            return []
+        await self._rate_limiter.acquire()
+        async with self._build_client() as client:
+            resp = await client.get(
+                self.SEARCH_URL,
+                params={
+                    "q": f"mediatype:audio AND creator:({clean})",
+                    "fl[]": ["creator"],
+                    "rows": limit,
+                    "output": "json",
+                },
+            )
+            check_http_status(resp, self.provider_id)
+            data = safe_parse_json(resp, self.provider_id)
+            docs = ((data.get("response") or {}).get("docs")) or [] if isinstance(data, dict) else []
+            seen: set[str] = set()
+            artists: list[dict[str, Any]] = []
+            for d in docs:
+                cr = d.get("creator")
+                if isinstance(cr, list) and cr:
+                    cr = cr[0]
+                name = str(cr or "").strip()
+                if name and name not in seen:
+                    seen.add(name)
+                    artists.append({"id": name, "name": name})
+            return artists[:limit]
+
+    async def search_albums(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        items = await self.search_tracks(query, limit=limit, search_type="album")
+        return [{"id": it.source_item_id, "title": it.title, "artist": it.artist} for it in items]
 
     async def get_track_details(self, item_id: str) -> NormalizedTrackResult | None:
         async with self._build_client() as client:
@@ -214,11 +271,12 @@ class InternetArchiveAdapter(ProviderAdapter):
         try:
             async with self._build_client() as client:
                 r = await client.get(self.SEARCH_URL, params={"q": "mediatype:audio", "rows": 1, "output": "json"})
-                ok = r.status_code == 200
-                return {
-                    "ok": ok,
-                    "status": "active" if ok else f"http_{r.status_code}",
-                    "detail": "Archive.org API acessível",
-                }
+                check_http_status(r, self.provider_id)
+                safe_parse_json(r, self.provider_id)
+                return {"ok": True, "status": "active", "detail": "Archive.org API acessível"}
+        except ProviderRateLimitError as exc:
+            return {"ok": False, "status": "rate_limited", "detail": str(exc)}
+        except ProviderError as exc:
+            return {"ok": False, "status": exc.error_category, "detail": str(exc)}
         except Exception as e:
-            return {"ok": False, "status": "unreachable", "detail": str(e)}
+            return {"ok": False, "status": "unreachable", "detail": sanitize_provider_error(e)}

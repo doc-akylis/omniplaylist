@@ -21,6 +21,17 @@ class PlaybackSourceKind(StrEnum):
     CATALOG = "catalog"
 
 
+class PlaybackTier(StrEnum):
+    """5-tier operational playback classification separating authenticated streams and unavailable sources."""
+
+    LOCAL_FILE = "local_file"
+    CATALOG = "catalog"
+    PREVIEW = "preview"
+    STREAM = "stream"
+    AUTHENTICATED_STREAM = "authenticated_stream"
+    UNAVAILABLE = "unavailable"
+
+
 class RangeSupport(StrEnum):
     """Known HTTP byte-range support level for an audio origin."""
 
@@ -58,6 +69,11 @@ class ResolvedPlaybackSource(BaseModel):
     duration_ms: int | None = None
     license_info: str | None = None
     reason: str = ""
+    quality_evidence_type: str = "DECLARED"
+    origin_classification: str = "UNKNOWN_SOURCE"
+    suspected_transcode: bool = False
+    is_derivative: bool = False
+    playback_tier: str | None = None
 
 
 class TrackPlaybackResolution(BaseModel):
@@ -84,6 +100,7 @@ class PlaybackProviderCapability(BaseModel):
     provider_id: str
     name: str
     source_kind: PlaybackSourceKind
+    playback_tier: PlaybackTier = PlaybackTier.CATALOG
     supports_catalog_search: bool = False
     supports_metadata: bool = True
     supports_preview: bool = False
@@ -97,12 +114,15 @@ class PlaybackProviderCapability(BaseModel):
     requires_backend_proxy: bool = False
     range_support: RangeSupport = RangeSupport.UNKNOWN
     allowed_stream_hosts: list[str] = Field(default_factory=list)
+    required_stream_headers: list[str] = Field(default_factory=list)
+    url_expires: bool = False
     verified_contract_note: str = ""
 
 
 @dataclass(frozen=True)
 class _VerifiedProfile:
     source_kind: PlaybackSourceKind
+    playback_tier: PlaybackTier
     supports_preview: bool
     supports_full_stream: bool
     provides_playable_url: bool
@@ -110,11 +130,14 @@ class _VerifiedProfile:
     range_support: RangeSupport
     allowed_stream_hosts: tuple[str, ...]
     verified_contract_note: str
+    required_stream_headers: tuple[str, ...] = ()
+    url_expires: bool = False
 
 
 _VERIFIED_PROFILES: dict[str, _VerifiedProfile] = {
     "local_file": _VerifiedProfile(
         source_kind=PlaybackSourceKind.LOCAL_FILE,
+        playback_tier=PlaybackTier.LOCAL_FILE,
         supports_preview=False,
         supports_full_stream=True,
         provides_playable_url=True,
@@ -125,6 +148,7 @@ _VERIFIED_PROFILES: dict[str, _VerifiedProfile] = {
     ),
     "internet_archive": _VerifiedProfile(
         source_kind=PlaybackSourceKind.STREAM,
+        playback_tier=PlaybackTier.STREAM,
         supports_preview=False,
         supports_full_stream=True,
         provides_playable_url=True,
@@ -135,16 +159,19 @@ _VERIFIED_PROFILES: dict[str, _VerifiedProfile] = {
     ),
     "wikimedia_commons": _VerifiedProfile(
         source_kind=PlaybackSourceKind.STREAM,
+        playback_tier=PlaybackTier.STREAM,
         supports_preview=False,
         supports_full_stream=True,
         provides_playable_url=True,
         requires_backend_proxy=True,
         range_support=RangeSupport.SUPPORTED,
         allowed_stream_hosts=("wikimedia.org",),
+        required_stream_headers=("User-Agent",),
         verified_contract_note="Retorna URLs diretas imageinfo em upload.wikimedia.org para arquivos de áudio.",
     ),
     "audius": _VerifiedProfile(
         source_kind=PlaybackSourceKind.STREAM,
+        playback_tier=PlaybackTier.STREAM,
         supports_preview=False,
         supports_full_stream=True,
         provides_playable_url=True,
@@ -155,6 +182,7 @@ _VERIFIED_PROFILES: dict[str, _VerifiedProfile] = {
     ),
     "jamendo": _VerifiedProfile(
         source_kind=PlaybackSourceKind.STREAM,
+        playback_tier=PlaybackTier.AUTHENTICATED_STREAM,
         supports_preview=False,
         supports_full_stream=True,
         provides_playable_url=True,
@@ -167,18 +195,21 @@ _VERIFIED_PROFILES: dict[str, _VerifiedProfile] = {
     ),
     "soundcloud": _VerifiedProfile(
         source_kind=PlaybackSourceKind.STREAM,
+        playback_tier=PlaybackTier.AUTHENTICATED_STREAM,
         supports_preview=False,
         supports_full_stream=True,
         provides_playable_url=True,
         requires_backend_proxy=True,
         range_support=RangeSupport.UNKNOWN,
         allowed_stream_hosts=("soundcloud.com", "sndcdn.com"),
+        url_expires=True,
         verified_contract_note=(
             "Exige SOUNDCLOUD_CLIENT_ID; stream/download URLs não devem ser expostas diretamente ao cliente."
         ),
     ),
     "freesound": _VerifiedProfile(
         source_kind=PlaybackSourceKind.PREVIEW,
+        playback_tier=PlaybackTier.PREVIEW,
         supports_preview=True,
         supports_full_stream=False,
         provides_playable_url=True,
@@ -189,16 +220,19 @@ _VERIFIED_PROFILES: dict[str, _VerifiedProfile] = {
     ),
     "deezer": _VerifiedProfile(
         source_kind=PlaybackSourceKind.PREVIEW,
+        playback_tier=PlaybackTier.PREVIEW,
         supports_preview=True,
         supports_full_stream=False,
         provides_playable_url=True,
         requires_backend_proxy=True,
         range_support=RangeSupport.SUPPORTED,
         allowed_stream_hosts=("dzcdn.net", "deezer.com"),
+        url_expires=True,
         verified_contract_note="API pública fornece prévia MP3 30s em CDN dzcdn.net; nunca áudio integral.",
     ),
     "itunes": _VerifiedProfile(
         source_kind=PlaybackSourceKind.PREVIEW,
+        playback_tier=PlaybackTier.PREVIEW,
         supports_preview=True,
         supports_full_stream=False,
         provides_playable_url=True,
@@ -209,6 +243,7 @@ _VERIFIED_PROFILES: dict[str, _VerifiedProfile] = {
     ),
     "musicbrainz": _VerifiedProfile(
         source_kind=PlaybackSourceKind.CATALOG,
+        playback_tier=PlaybackTier.CATALOG,
         supports_preview=False,
         supports_full_stream=False,
         provides_playable_url=False,
@@ -219,6 +254,7 @@ _VERIFIED_PROFILES: dict[str, _VerifiedProfile] = {
     ),
     "discogs": _VerifiedProfile(
         source_kind=PlaybackSourceKind.CATALOG,
+        playback_tier=PlaybackTier.CATALOG,
         supports_preview=False,
         supports_full_stream=False,
         provides_playable_url=False,
@@ -229,6 +265,7 @@ _VERIFIED_PROFILES: dict[str, _VerifiedProfile] = {
     ),
     "spotify": _VerifiedProfile(
         source_kind=PlaybackSourceKind.CATALOG,
+        playback_tier=PlaybackTier.CATALOG,
         supports_preview=False,
         supports_full_stream=False,
         provides_playable_url=False,
@@ -242,6 +279,7 @@ _VERIFIED_PROFILES: dict[str, _VerifiedProfile] = {
     ),
     "sevendigital": _VerifiedProfile(
         source_kind=PlaybackSourceKind.CATALOG,
+        playback_tier=PlaybackTier.UNAVAILABLE,
         supports_preview=False,
         supports_full_stream=False,
         provides_playable_url=False,
@@ -255,6 +293,7 @@ _VERIFIED_PROFILES: dict[str, _VerifiedProfile] = {
     ),
     "rights_foundry": _VerifiedProfile(
         source_kind=PlaybackSourceKind.CATALOG,
+        playback_tier=PlaybackTier.UNAVAILABLE,
         supports_preview=False,
         supports_full_stream=False,
         provides_playable_url=False,
@@ -268,6 +307,7 @@ _VERIFIED_PROFILES: dict[str, _VerifiedProfile] = {
     ),
     "qobuz": _VerifiedProfile(
         source_kind=PlaybackSourceKind.CATALOG,
+        playback_tier=PlaybackTier.UNAVAILABLE,
         supports_preview=False,
         supports_full_stream=False,
         provides_playable_url=False,
@@ -302,6 +342,7 @@ class PlaybackCapabilitiesRegistry:
             provider_id="local_file",
             name="Arquivo Local Autorizado",
             source_kind=prof.source_kind,
+            playback_tier=prof.playback_tier,
             supports_catalog_search=False,
             supports_metadata=True,
             supports_preview=prof.supports_preview,
@@ -315,6 +356,8 @@ class PlaybackCapabilitiesRegistry:
             requires_backend_proxy=prof.requires_backend_proxy,
             range_support=prof.range_support,
             allowed_stream_hosts=list(prof.allowed_stream_hosts),
+            required_stream_headers=list(prof.required_stream_headers),
+            url_expires=prof.url_expires,
             verified_contract_note=prof.verified_contract_note,
         )
 
@@ -327,6 +370,7 @@ class PlaybackCapabilitiesRegistry:
                 provider_id=caps.provider_id,
                 name=caps.name,
                 source_kind=PlaybackSourceKind.CATALOG,
+                playback_tier=PlaybackTier.CATALOG,
                 supports_catalog_search=caps.supports_search_tracks,
                 supports_metadata=True,
                 supports_preview=False,
@@ -340,6 +384,8 @@ class PlaybackCapabilitiesRegistry:
                 requires_backend_proxy=False,
                 range_support=RangeSupport.UNSUPPORTED,
                 allowed_stream_hosts=[],
+                required_stream_headers=[],
+                url_expires=False,
                 verified_contract_note="Provedor sem contrato verificado de reprodução; tratado como catálogo.",
             )
 
@@ -347,6 +393,7 @@ class PlaybackCapabilitiesRegistry:
             provider_id=caps.provider_id,
             name=caps.name,
             source_kind=prof.source_kind,
+            playback_tier=prof.playback_tier,
             supports_catalog_search=caps.supports_search_tracks,
             supports_metadata=True,
             supports_preview=prof.supports_preview,
@@ -360,6 +407,8 @@ class PlaybackCapabilitiesRegistry:
             requires_backend_proxy=prof.requires_backend_proxy,
             range_support=prof.range_support,
             allowed_stream_hosts=list(prof.allowed_stream_hosts),
+            required_stream_headers=list(prof.required_stream_headers),
+            url_expires=prof.url_expires,
             verified_contract_note=prof.verified_contract_note,
         )
 

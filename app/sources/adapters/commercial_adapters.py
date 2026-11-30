@@ -13,6 +13,11 @@ from app.sources.base import (
     ProviderAdapter,
     ProviderCapabilities,
     ProviderCategory,
+    ProviderError,
+    ProviderRateLimitError,
+    check_http_status,
+    safe_parse_json,
+    sanitize_provider_error,
 )
 
 
@@ -28,6 +33,9 @@ class _BaseCommercialDeliveryAdapter(ProviderAdapter):
     def is_configured(self) -> bool:
         return len(self._missing_creds()) == 0
 
+    async def _probe_endpoint(self) -> tuple[str, dict[str, str], dict[str, Any]]:
+        return "", {}, {}
+
     async def health_check(self) -> dict[str, Any]:
         missing = self._missing_creds()
         if missing:
@@ -36,11 +44,31 @@ class _BaseCommercialDeliveryAdapter(ProviderAdapter):
                 "status": "requires_credentials",
                 "detail": f"Contrato B2B / credenciais pendentes: {', '.join(missing)}",
             }
-        return {
-            "ok": True,
-            "status": "configured",
-            "detail": "Credenciais comerciais configuradas (requer aprovação explícita antes de cobrança).",
-        }
+        probe_url, hdrs, params = await self._probe_endpoint()
+        if not probe_url:
+            return {
+                "ok": True,
+                "status": "configured",
+                "detail": "Credenciais comerciais configuradas (requer aprovação explícita antes de cobrança).",
+            }
+        try:
+            async with build_safe_async_client(
+                timeout=getattr(self, "timeout", 8.0), headers=hdrs, transport=getattr(self, "_transport", None)
+            ) as client:
+                resp = await client.get(probe_url, params=params)
+                check_http_status(resp, self.provider_id)
+                safe_parse_json(resp, self.provider_id)
+                return {
+                    "ok": True,
+                    "status": "active",
+                    "detail": "API B2B autenticada e acessível (requer aprovação explícita antes de cobrança).",
+                }
+        except ProviderRateLimitError as exc:
+            return {"ok": False, "status": "rate_limited", "detail": str(exc)}
+        except ProviderError as exc:
+            return {"ok": False, "status": exc.error_category, "detail": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "status": "unreachable", "detail": sanitize_provider_error(exc)}
 
 
 class SevenDigitalMassiveMusicAdapter(_BaseCommercialDeliveryAdapter):
@@ -90,11 +118,20 @@ class SevenDigitalMassiveMusicAdapter(_BaseCommercialDeliveryAdapter):
             restrictions="Exige acordo comercial ativo; aquisições pagas exigem aprovação explícita do usuário.",
         )
 
+    async def _probe_endpoint(self) -> tuple[str, dict[str, str], dict[str, Any]]:
+        return (
+            f"{self.BASE_URL}/track/search",
+            {"Accept": "application/json"},
+            {"q": "test", "oauth_consumer_key": self.api_key.strip(), "pagesize": 1},
+        )
+
     async def search_tracks(
-        self, query: str, limit: int = 8, search_type: str = "track"
+        self, query: str, limit: int = 8, search_type: str = "track", offset: int = 0
     ) -> list[NormalizedTrackResult]:
         if not self.is_configured() or not query.strip():
             return []
+        pagesize = max(1, int(limit))
+        page = (max(0, int(offset)) // pagesize) + 1
         results: list[NormalizedTrackResult] = []
         async with build_safe_async_client(timeout=self.timeout, transport=self._transport) as client:
             resp = await client.get(
@@ -102,20 +139,31 @@ class SevenDigitalMassiveMusicAdapter(_BaseCommercialDeliveryAdapter):
                 params={
                     "q": query.strip(),
                     "oauth_consumer_key": self.api_key.strip(),
-                    "pagesize": limit,
+                    "pagesize": pagesize,
+                    "page": page,
                 },
                 headers={"Accept": "application/json"},
             )
-            if resp.status_code != 200:
-                return []
-            items = ((resp.json().get("searchResults") or {}).get("searchResult")) or []
+            check_http_status(resp, self.provider_id)
+            data = safe_parse_json(resp, self.provider_id)
+            items = ((data.get("searchResults") or {}).get("searchResult")) or [] if isinstance(data, dict) else []
             for row in items[:limit]:
+                if not isinstance(row, dict):
+                    continue
                 trk = row.get("track") or row
+                if not isinstance(trk, dict):
+                    continue
                 tid = str(trk.get("id") or "")
                 title = str(trk.get("title") or "Unknown")
                 artist = str(((trk.get("artist") or {}).get("name")) or "Unknown Artist")
                 price_info = (trk.get("price") or {}).get("formattedPrice") or "Sob contrato/compra"
                 dl_url = trk.get("downloadUrl") or trk.get("download_url")
+                raw_fmt = str(trk.get("format") or trk.get("codec") or "").strip().lower() or None
+                if not raw_fmt and isinstance(dl_url, str) and "." in dl_url.rsplit("/", 1)[-1]:
+                    ext = dl_url.rsplit(".", 1)[-1].split("?", 1)[0].lower()
+                    if ext in ("flac", "wav", "mp3", "aac", "m4a"):
+                        raw_fmt = ext
+                is_lossless = raw_fmt in ("flac", "wav", "alac", "aiff") if raw_fmt else False
                 results.append(
                     NormalizedTrackResult(
                         provider_id=self.provider_id,
@@ -141,16 +189,18 @@ class SevenDigitalMassiveMusicAdapter(_BaseCommercialDeliveryAdapter):
                         ),
                         formats=[
                             FormatOption(
-                                codec="flac",
-                                container="flac",
-                                is_lossless=True,
+                                codec=raw_fmt,
+                                container=raw_fmt,
+                                is_lossless=is_lossless,
                                 download_url=dl_url,
                             )
                         ]
-                        if dl_url
+                        if (dl_url and raw_fmt)
                         else [],
-                        declared_codec="flac",
-                        origin_classification="LOSSLESS_SOURCE",
+                        declared_codec=raw_fmt,
+                        origin_classification=(
+                            "LOSSLESS_SOURCE" if is_lossless else ("LOSSY_SOURCE" if raw_fmt else "UNKNOWN_SOURCE")
+                        ),
                         requires_payment=True,
                         estimated_cost_label=str(price_info),
                     )
@@ -195,8 +245,15 @@ class TheRightsFoundryAdapter(_BaseCommercialDeliveryAdapter):
             restrictions="Exige RIGHTS_FOUNDRY_API_KEY contratada e aprovação explícita de aquisição.",
         )
 
+    async def _probe_endpoint(self) -> tuple[str, dict[str, str], dict[str, Any]]:
+        return (
+            f"{self.BASE_URL}/tracks/search",
+            {"Authorization": f"Bearer {self.api_key.strip()}"},
+            {"q": "test", "limit": 1},
+        )
+
     async def search_tracks(
-        self, query: str, limit: int = 8, search_type: str = "track"
+        self, query: str, limit: int = 8, search_type: str = "track", offset: int = 0
     ) -> list[NormalizedTrackResult]:
         if not self.is_configured() or not query.strip():
             return []
@@ -206,13 +263,23 @@ class TheRightsFoundryAdapter(_BaseCommercialDeliveryAdapter):
             headers={"Authorization": f"Bearer {self.api_key.strip()}"},
             transport=self._transport,
         ) as client:
-            resp = await client.get(f"{self.BASE_URL}/tracks/search", params={"q": query.strip(), "limit": limit})
-            if resp.status_code != 200:
-                return []
-            for item in (resp.json().get("tracks") or [])[:limit]:
+            resp = await client.get(
+                f"{self.BASE_URL}/tracks/search",
+                params={"q": query.strip(), "limit": limit, "offset": max(0, int(offset))},
+            )
+            check_http_status(resp, self.provider_id)
+            data = safe_parse_json(resp, self.provider_id)
+            tracks = (data.get("tracks") or []) if isinstance(data, dict) else []
+            for item in tracks[:limit]:
+                if not isinstance(item, dict):
+                    continue
                 tid = str(item.get("id") or "")
                 dl_url = item.get("master_download_url") or item.get("download_url")
                 price_label = item.get("license_fee") or "Licença B2B"
+                codec = str(item.get("codec") or item.get("format") or "").strip().lower() or None
+                bit_depth = int(item["bit_depth"]) if item.get("bit_depth") else None
+                sample_rate_hz = int(item["sample_rate_hz"]) if item.get("sample_rate_hz") else None
+                is_lossless = codec in ("wav", "flac", "aiff", "alac") if codec else False
                 results.append(
                     NormalizedTrackResult(
                         provider_id=self.provider_id,
@@ -236,20 +303,22 @@ class TheRightsFoundryAdapter(_BaseCommercialDeliveryAdapter):
                         ),
                         formats=[
                             FormatOption(
-                                codec="wav",
-                                container="wav",
-                                bit_depth=24,
-                                sample_rate_hz=48000,
-                                is_lossless=True,
+                                codec=codec,
+                                container=codec,
+                                bit_depth=bit_depth,
+                                sample_rate_hz=sample_rate_hz,
+                                is_lossless=is_lossless,
                                 download_url=dl_url,
                             )
                         ]
-                        if dl_url
+                        if (dl_url and codec)
                         else [],
-                        declared_codec="wav",
-                        declared_bit_depth=24,
-                        declared_sample_rate_hz=48000,
-                        origin_classification="LOSSLESS_SOURCE",
+                        declared_codec=codec,
+                        declared_bit_depth=bit_depth,
+                        declared_sample_rate_hz=sample_rate_hz,
+                        origin_classification=(
+                            "LOSSLESS_SOURCE" if is_lossless else ("LOSSY_SOURCE" if codec else "UNKNOWN_SOURCE")
+                        ),
                         requires_payment=True,
                         estimated_cost_label=str(price_label),
                     )
@@ -305,8 +374,15 @@ class QobuzPartnerAdapter(_BaseCommercialDeliveryAdapter):
             ),
         )
 
+    async def _probe_endpoint(self) -> tuple[str, dict[str, str], dict[str, Any]]:
+        return (
+            f"{self.BASE_URL}/track/search",
+            {"X-App-Id": self.app_id.strip(), "X-User-Auth-Token": self.user_token.strip()},
+            {"query": "test", "limit": 1},
+        )
+
     async def search_tracks(
-        self, query: str, limit: int = 8, search_type: str = "track"
+        self, query: str, limit: int = 8, search_type: str = "track", offset: int = 0
     ) -> list[NormalizedTrackResult]:
         if not self.is_configured() or not query.strip():
             return []
@@ -316,18 +392,28 @@ class QobuzPartnerAdapter(_BaseCommercialDeliveryAdapter):
             headers={"X-App-Id": self.app_id.strip(), "X-User-Auth-Token": self.user_token.strip()},
             transport=self._transport,
         ) as client:
-            resp = await client.get(f"{self.BASE_URL}/track/search", params={"query": query.strip(), "limit": limit})
-            if resp.status_code != 200:
-                return []
-            items = ((resp.json().get("tracks") or {}).get("items")) or []
+            resp = await client.get(
+                f"{self.BASE_URL}/track/search",
+                params={"query": query.strip(), "limit": limit, "offset": max(0, int(offset))},
+            )
+            check_http_status(resp, self.provider_id)
+            data = safe_parse_json(resp, self.provider_id)
+            items = ((data.get("tracks") or {}).get("items")) or [] if isinstance(data, dict) else []
             for item in items[:limit]:
+                if not isinstance(item, dict):
+                    continue
                 tid = str(item.get("id") or "")
                 title = str(item.get("title") or "Unknown")
                 artist = str(((item.get("performer") or {}).get("name")) or "Unknown")
                 dl_url = item.get("authorized_download_url")
-                bit_depth = item.get("maximum_bit_depth") or 16
-                sr_khz = item.get("maximum_sampling_rate") or 44.1
-                sr_hz = int(float(sr_khz) * 1000) if float(sr_khz) < 1000 else int(sr_khz)
+                raw_bd = item.get("maximum_bit_depth")
+                raw_sr = item.get("maximum_sampling_rate")
+                bit_depth = int(raw_bd) if raw_bd is not None else None
+                sr_hz: int | None = None
+                if raw_sr is not None:
+                    sr_val = float(raw_sr)
+                    sr_hz = int(sr_val * 1000) if sr_val < 1000 else int(sr_val)
+                declared_codec = "flac" if (bit_depth is not None or sr_hz is not None or dl_url) else None
                 results.append(
                     NormalizedTrackResult(
                         provider_id=self.provider_id,
@@ -354,7 +440,7 @@ class QobuzPartnerAdapter(_BaseCommercialDeliveryAdapter):
                             FormatOption(
                                 codec="flac",
                                 container="flac",
-                                bit_depth=int(bit_depth),
+                                bit_depth=bit_depth,
                                 sample_rate_hz=sr_hz,
                                 is_lossless=True,
                                 download_url=dl_url,
@@ -362,10 +448,10 @@ class QobuzPartnerAdapter(_BaseCommercialDeliveryAdapter):
                         ]
                         if dl_url
                         else [],
-                        declared_codec="flac",
-                        declared_bit_depth=int(bit_depth),
+                        declared_codec=declared_codec,
+                        declared_bit_depth=bit_depth,
                         declared_sample_rate_hz=sr_hz,
-                        origin_classification="LOSSLESS_SOURCE",
+                        origin_classification="LOSSLESS_SOURCE" if declared_codec == "flac" else "UNKNOWN_SOURCE",
                         requires_payment=True,
                         estimated_cost_label="Compra Hi-Res Qobuz",
                     )
